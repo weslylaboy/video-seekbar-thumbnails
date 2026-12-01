@@ -35,7 +35,7 @@
 
   const CONFIG = {
     enabled: true,
-    debug: false,              // true = log decisions to the console as "[vsp]"
+    debug: true,               // 0.1.3: on for the mobile test (HUD + console). Set false to hide.
 
     thumbWidth: 160,           // CSS px; never scaled by devicePixelRatio
     maxThumbHeight: 120,       // CSS px cap, so a portrait source stays compact
@@ -87,6 +87,10 @@
   };
 
   const log = (...args) => { if (CONFIG.debug) console.debug('[vsp]', ...args); };
+
+  // Shown in the on-screen HUD. Keep in sync with manifest.json.
+  const EXT_VERSION = '0.1.3';
+
 
   // Marks a document as handled so a parent frame's script and the frame's
   // own script never both manage it (that would mean two previews).
@@ -211,6 +215,17 @@
           node.localName === 'media-player') return node;
     }
     return null;
+  }
+
+  /** Vidstack's thumbnail helper <video> inside the slider preview. */
+  function isHelperPreviewVideo(el) {
+    let node = el;
+    for (let i = 0; i < 8 && node; i++, node = parentOrHost(node)) {
+      if (node.nodeType !== 1) continue;
+      const cls = node.getAttribute && (node.getAttribute('class') || '');
+      if (/vds-slider-video|vds-slider-preview|vds-slider-thumbnail|vds-thumbnail/.test(cls)) return true;
+    }
+    return false;
   }
 
   /** True when `el` is (or is inside) a Vidstack / media-chrome time slider. */
@@ -827,6 +842,47 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* DebugHUD: always-on corner overlay when CONFIG.debug is set          */
+  /* ------------------------------------------------------------------ */
+
+  class DebugHUD {
+    constructor(doc) {
+      this.doc = doc;
+      this.host = doc.createElement('vsp-debug');
+      this.usePopover = typeof this.host.showPopover === 'function';
+      if (this.usePopover) this.host.setAttribute('popover', 'manual');
+      const shadow = this.host.attachShadow({ mode: 'closed' });
+      this.box = doc.createElement('div');
+      this.box.style.cssText =
+        'box-sizing:border-box;padding:4px 6px;border-radius:4px;' +
+        'background:rgba(0,40,0,.82);color:#9f9;font:11px/14px ui-monospace,Menlo,Consolas,monospace;' +
+        'white-space:pre-wrap;word-break:break-word;max-width:min(240px,calc(100vw - 16px));' +
+        'pointer-events:none;text-shadow:0 1px 0 #000;';
+      shadow.append(this.box);
+      this.lines = [];
+      this.attach();
+    }
+
+    attach() {
+      const parent = this.doc.documentElement;
+      if (this.host.parentNode !== parent) parent.append(this.host);
+      if (this.usePopover && !this.host.matches(':popover-open')) {
+        try { this.host.showPopover(); } catch (_) { /* fixed-position fallback */ }
+      }
+    }
+
+    set(text) {
+      this.attach();
+      if (this.box.textContent !== text) this.box.textContent = text;
+    }
+
+    dispose() {
+      try { if (this.usePopover && this.host.matches(':popover-open')) this.host.hidePopover(); } catch (_) {}
+      this.host.remove();
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* DocController: discovery + input handling for one document          */
   /* ------------------------------------------------------------------ */
 
@@ -853,6 +909,16 @@
       this.pressed = false;            // a button/finger is down
       this.pressOrigin = null;         // {x, y} where the current press began
       this.sawTouchEvents = false;
+      this.cancelGrace = 0;            // timer after pointercancel
+      this.lastEventObj = null;        // de-dupe window+document listeners
+      this.recentEvents = [];          // last event types for the debug HUD
+      this.pcancelCount = 0;
+      this.lastHitKind = '';
+      this.lastReason = 'init';
+      this.attrDragging = false;       // preview driven by the player's data-preview
+      this.hud = CONFIG.debug ? new DebugHUD(doc) : null;
+      this.playerAttrObserver = new MutationObserver(() => this.syncFromPlayer());
+      this.observedPlayers = new WeakSet();
       this.active = null;              // TrackedVideo being previewed
       this.dragging = false;           // the press started on the active seekbar
       this.hoverSince = 0;
@@ -868,6 +934,7 @@
       this.observe(doc);
       this.listen();
       this.scan();
+      this.updateHud();
     }
 
     observe(root) {
@@ -878,21 +945,40 @@
 
     listen() {
       const opts = { capture: true, passive: true, signal: this.abort.signal };
-      const d = this.doc;
       const onPointer = (e) => this.onPointer(e);
-      for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) d.addEventListener(type, onPointer, opts);
-      d.addEventListener('pointerout', (e) => {
+      const onTouch = (e) => this.onTouch(e);
+      // Window capture runs first, then document. Some pages stopImmediatePropagation
+      // on the document; listening on both and de-duping the same event covers that.
+      for (const target of [this.win, this.doc]) {
+        if (!target || !target.addEventListener) continue;
+        for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+          target.addEventListener(type, onPointer, opts);
+        }
+        for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+          target.addEventListener(type, onTouch, opts);
+        }
+      }
+      this.doc.addEventListener('pointerout', (e) => {
         if (!e.relatedTarget && e.pointerType === 'mouse' && !this.pressed) this.scheduleHide(CONFIG.mouseHideDelayMs);
       }, opts);
-      // After pointercancel (the browser started a pan) pointer events stop on
-      // mobile, but touch events keep coming. Many players drive their
-      // seekbars from those.
-      const onTouch = (e) => this.onTouch(e);
-      for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) d.addEventListener(type, onTouch, opts);
-      d.addEventListener('scroll', () => { if (!this.pressed) this.hideNow(); }, opts);
-      d.addEventListener('fullscreenchange', () => this.hideNow(), opts);
-      d.addEventListener('visibilitychange', () => { if (d.hidden) this.hideNow(); }, opts);
+      this.doc.addEventListener('scroll', () => { if (!this.pressed) this.hideNow(); }, opts);
+      this.doc.addEventListener('fullscreenchange', () => this.hideNow(), opts);
+      this.doc.addEventListener('visibilitychange', () => { if (this.doc.hidden) this.hideNow(); }, opts);
       this.win.addEventListener('load', () => this.scheduleScan(), opts);
+    }
+
+    noteEvent(type) {
+      this.recentEvents.push(type);
+      if (this.recentEvents.length > 10) this.recentEvents.shift();
+      if (type === 'pointercancel') this.pcancelCount++;
+      this.updateHud();
+    }
+
+    /** Same event object arrives at window then document; handle it once. */
+    isDuplicate(e) {
+      if (this.lastEventObj === e) return true;
+      this.lastEventObj = e;
+      return false;
     }
 
     /* ---------- discovery ---------- */
@@ -916,6 +1002,7 @@
      */
     scan() {
       const start = performance.now();
+      if (this.doc.documentElement) this.doc.documentElement.setAttribute(CLAIM_ATTR, '');
       const found = new Set();
       this.walk(this.doc, found);
       this.lastScan = performance.now();
@@ -925,6 +1012,8 @@
           this.tracked.set(v, new TrackedVideo(v, this));
           log('tracking video', v.currentSrc || v.src);
         }
+        const root = closestPlayer(v);
+        if (root) this.observePlayer(root);
       }
       for (const [v, tv] of this.tracked) {
         if (!found.has(v)) this.untrack(v, tv);
@@ -935,17 +1024,14 @@
           this.childFrames.delete(frame);
         }
       }
+      this.updateHud();
     }
 
     walk(root, found) {
       const walker = this.doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       for (let el = walker.nextNode(); el; el = walker.nextNode()) {
         const name = el.localName;
-        if (name === 'video') {
-          // Vidstack's slider preview mounts a hidden helper <video>; don't track it.
-          const host = el.closest && el.closest('.vds-slider-video, .vds-slider-preview, .vds-slider-thumbnail, .vds-thumbnail');
-          if (!host) found.add(el);
-        }
+        if (name === 'video' && !isHelperPreviewVideo(el)) found.add(el);
         else if (name === 'iframe' || name === 'frame') this.maybeAdoptFrame(el);
         const shadow = getShadowRoot(el);
         if (shadow) {
@@ -988,6 +1074,96 @@
       }, { once: true, signal: this.abort.signal });
     }
 
+    observePlayer(root) {
+      if (!root || this.observedPlayers.has(root)) return;
+      this.observedPlayers.add(root);
+      this.playerAttrObserver.observe(root, { attributes: true, attributeFilter: ['data-preview'] });
+    }
+
+    /**
+     * Vidstack sets data-preview on the player while the user is scrubbing,
+     * including the swipe-on-video gesture. If pointer events were cancelled
+     * (Android pan) we can still show a preview from that flag and the slider's
+     * aria values.
+     */
+    syncFromPlayer() {
+      let found = false;
+      for (const tv of this.tracked.values()) {
+        if (!tv.video.isConnected) continue;
+        const root = closestPlayer(tv.video);
+        if (root) this.observePlayer(root);
+        if (!root || !root.hasAttribute('data-preview')) continue;
+        const v = tv.video;
+        if (!Number.isFinite(v.duration) || v.duration <= 0) {
+          this.lastReason = 'preview-attr, no-duration';
+          this.updateHud();
+          continue;
+        }
+        const zone = tv.zone(true, false) || tv.surfaceScrubZone(false);
+        if (!zone) {
+          this.lastReason = 'preview-attr, no-zone';
+          this.updateHud();
+          continue;
+        }
+        found = true;
+        let x = this.point ? this.point.x : (zone.railLeft + zone.railWidth / 2);
+        let time = null;
+        const sb = tv.currentSeekbar(false);
+        if (sb) {
+          const now = parseFloat(sb.getAttribute('aria-valuenow'));
+          const max = parseFloat(sb.getAttribute('aria-valuemax'));
+          const min = parseFloat(sb.getAttribute('aria-valuemin')) || 0;
+          if (Number.isFinite(now) && Number.isFinite(max) && max > min) {
+            const frac = (now - min) / (max - min);
+            time = frac * v.duration;
+            x = zone.railLeft + frac * zone.railWidth;
+          }
+        }
+        if (time == null) {
+          if (!this.point) continue;
+          time = clamp((this.point.x - zone.railLeft) / zone.railWidth, 0, 1) * v.duration;
+        }
+        this.attrDragging = true;
+        this.pressed = true;
+        this.dragging = true;
+        this.active = tv;
+        tv.grabber.checkSource();
+        const labelOnly = tv.grabber.mode !== 'auto';
+        this.ui.prepare(tv, labelOnly);
+        this.ui.show(x, zone, formatTime(time, v.duration));
+        if (!labelOnly) tv.grabber.request(time);
+        this.lastHitKind = 'attr';
+        this.lastReason = 'player data-preview';
+        this.updateHud();
+        return;
+      }
+      if (this.attrDragging && !found) {
+        this.attrDragging = false;
+        this.endPress(true);
+      }
+    }
+
+    updateHud() {
+      if (!this.hud) return;
+      const videos = [...this.tracked.keys()].filter((v) => v.isConnected);
+      const v = (this.active && this.active.video) || videos[0];
+      const dur = v && Number.isFinite(v.duration) ? v.duration.toFixed(1) : (v ? String(v.duration) : '-');
+      const src = v ? (v.currentSrc || v.src || '') : '';
+      let srcKind = 'none';
+      if (v && v.mediaKeys) srcKind = 'drm';
+      else if (v && v.srcObject) srcKind = v.srcObject.constructor ? v.srcObject.constructor.name : 'srcObject';
+      else if (/^blob:/i.test(src)) srcKind = 'blob/mse';
+      else if (src) srcKind = (src.split('?')[0].split('.').pop() || 'url').slice(0, 8);
+      const lines = [
+        'vsp ' + EXT_VERSION + ' debug',
+        'vids=' + videos.length + ' tracked=' + this.tracked.size + ' dur=' + dur + ' ' + srcKind,
+        'ev=' + (this.recentEvents.slice(-5).join(',') || '-'),
+        'pcancel=' + this.pcancelCount + ' pressed=' + (this.pressed ? 1 : 0) + ' drag=' + (this.dragging ? 1 : 0),
+        'hit=' + (this.lastHitKind || '-') + ' ' + (this.lastReason || '')
+      ];
+      this.hud.set(lines.join('\n'));
+    }
+
     untrack(v, tv) {
       if (this.active === tv) { this.active = null; this.hideNow(); }
       if (this.ui.owner === tv) this.ui.owner = null;
@@ -999,11 +1175,14 @@
     /* ---------- input ---------- */
 
     onPointer(e) {
+      if (this.isDuplicate(e)) return;
+      this.noteEvent(e.type);
       const touch = e.pointerType !== 'mouse';
       switch (e.type) {
         case 'pointerdown':
           this.pressed = true;
           this.dragging = false;
+          this.attrDragging = false;
           this.pressOrigin = { x: e.clientX, y: e.clientY };
           this.scheduleScan();
           break;
@@ -1011,8 +1190,11 @@
           this.endPress(touch);
           break;
         case 'pointercancel':
-          // On Android, touch events usually continue after a cancel; wait for touchend.
-          if (!this.sawTouchEvents) this.endPress(touch);
+          // On Android, the browser fires this when it takes the pointer for a
+          // pan (the video's touch-action is often "manipulation"). Pointer
+          // events stop, but touch events usually continue. Do not end the
+          // press here; arm a short grace timer in case they don't.
+          this.armCancelGrace(touch);
           return;
         default:
           if (performance.now() - this.lastScan > 2000) this.scheduleScan();
@@ -1020,8 +1202,23 @@
       this.sample(e.clientX, e.clientY, touch, e.type === 'pointerdown');
     }
 
+    armCancelGrace(touch) {
+      clearTimeout(this.cancelGrace);
+      this.cancelGrace = setTimeout(() => {
+        this.cancelGrace = 0;
+        if (!this.pressed) return;
+        if (this.sawTouchEvents) return; // touchend will finish the gesture
+        this.lastReason = 'pointercancel grace';
+        this.updateHud();
+        this.endPress(touch);
+      }, 150);
+    }
+
     onTouch(e) {
+      if (this.isDuplicate(e)) return;
       this.sawTouchEvents = true;
+      clearTimeout(this.cancelGrace);
+      this.noteEvent(e.type);
       if (e.type === 'touchend' || e.type === 'touchcancel') {
         if (e.touches.length === 0) this.endPress(true);
         return;
@@ -1031,6 +1228,7 @@
       if (e.type === 'touchstart' && !this.pressed) {
         this.pressed = true;
         this.dragging = false;
+        this.attrDragging = false;
         this.pressOrigin = { x: t.clientX, y: t.clientY };
       }
       this.sample(t.clientX, t.clientY, true, e.type === 'touchstart');
@@ -1040,6 +1238,8 @@
       this.pressed = false;
       this.dragging = false;
       this.pressOrigin = null;
+      clearTimeout(this.cancelGrace);
+      this.cancelGrace = 0;
       if (touch) this.scheduleHide(CONFIG.touchHideDelayMs);
       else this.schedule();          // mouse: re-check hover state at the release point
     }
@@ -1089,7 +1289,11 @@
       p.isDown = false;
 
       // Touch has no hover: only preview while a finger is down.
-      if (p.touch && !this.pressed) return;
+      if (p.touch && !this.pressed) {
+        this.lastReason = 'touch but not pressed';
+        this.updateHud();
+        return;
+      }
 
       let hit = null;
       if (this.dragging && this.active) {
@@ -1104,9 +1308,17 @@
         // A surface hit only counts after a mostly-horizontal swipe (isDown
         // is only true for the pointerdown sample, so later moves use pressed).
         if (hit && this.pressed) {
-          if (hit.kind === 'surface' && !this.swipedHorizontally(p)) return;
+          if (hit.kind === 'surface' && !this.swipedHorizontally(p)) {
+            this.lastHitKind = 'surface';
+            this.lastReason = 'waiting for swipe';
+            this.updateHud();
+            return;
+          }
           this.dragging = true;
         } else if (hit && hit.kind === 'surface' && !this.dragging) {
+          this.lastHitKind = 'surface';
+          this.lastReason = 'surface, not dragging';
+          this.updateHud();
           return;
         }
         // Once a surface swipe is recognized, map and place using the rail.
@@ -1118,6 +1330,11 @@
 
       if (!hit) {
         this.hoverSince = 0;
+        this.lastHitKind = '';
+        const n = this.tracked.size;
+        const anyDur = [...this.tracked.keys()].some((v) => Number.isFinite(v.duration) && v.duration > 0);
+        this.lastReason = !n ? 'no video' : (!anyDur ? 'no duration yet' : 'no hit');
+        this.updateHud();
         if (this.ui.visible) this.scheduleHide(p.touch ? CONFIG.touchHideDelayMs : CONFIG.mouseHideDelayMs);
         return;
       }
@@ -1145,6 +1362,9 @@
       this.ui.prepare(tv, labelOnly);
       this.ui.show(p.x, zone, formatTime(time, v.duration));
       if (!labelOnly) tv.grabber.request(time);
+      this.lastHitKind = hit.kind || 'rail';
+      this.lastReason = labelOnly ? 'label-only' : 'showing';
+      this.updateHud();
     }
 
     /** Grabber callback: the clone for `tv` is showing the requested frame. */
@@ -1169,9 +1389,12 @@
     dispose() {
       this.abort.abort();
       this.observer.disconnect();
+      this.playerAttrObserver.disconnect();
       clearTimeout(this.scanTimer);
+      clearTimeout(this.cancelGrace);
       if (this.rafId) this.win.cancelAnimationFrame(this.rafId);
       this.hideNow();
+      if (this.hud) this.hud.dispose();
       for (const [v, tv] of this.tracked) this.untrack(v, tv);
       for (const ctl of this.childFrames.values()) ctl.dispose();
       this.childFrames.clear();
