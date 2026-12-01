@@ -8,6 +8,11 @@ comes from a small hidden copy.
 
 I tried it on archive.org, on the computer and on a phone.
 
+![Preview thumbnail above the progress bar on a video](docs/preview-phone.png)
+
+This is how it looks on a phone. The video is Big Buck Bunny by the
+Blender Foundation, CC BY 3.0.
+
 ```
 video-seekbar-preview/
 ├── manifest.json
@@ -20,7 +25,8 @@ video-seekbar-preview/
 │   ├── hook.js
 │   └── page-hls.js
 ├── docs/
-│   └── AMO-LISTING.md
+│   ├── AMO-LISTING.md
+│   └── preview-phone.png
 ├── icons/
 │   ├── README.md
 │   ├── icon.svg, icon-16.svg, icon-light.svg, icon-light-16.svg
