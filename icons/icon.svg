@@ -1,7 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
-  <rect x="4" y="14" width="88" height="60" rx="8" fill="#1f2937"/>
-  <path d="M40 30v28l22-14z" fill="#f9fafb"/>
-  <rect x="10" y="80" width="76" height="6" rx="3" fill="#4b5563"/>
-  <rect x="10" y="80" width="44" height="6" rx="3" fill="#3b82f6"/>
-  <circle cx="54" cy="83" r="7" fill="#3b82f6"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Video Seekbar Preview: a dark video tile, a seek rail with a knob,
+       and a floating thumbnail card pointing at the playhead. -->
+  <rect x="2" y="2" width="28" height="28" rx="7" fill="#102538" stroke="#7EB3D6" stroke-width="2"/>
+  <!-- Seek track -->
+  <rect x="5.5" y="23.4" width="21" height="3.4" rx="1.7" fill="#2A445C"/>
+  <rect x="5.5" y="23.4" width="12.2" height="3.4" rx="1.7" fill="#F5B942"/>
+  <!-- Playhead knob, with a dark ring so it stays distinct from the rail -->
+  <circle cx="18.5" cy="25.1" r="3.55" fill="#102538"/>
+  <circle cx="18.5" cy="25.1" r="2.85" fill="#F5B942"/>
+  <circle cx="18.5" cy="25.1" r="1.15" fill="#FFF6DE"/>
+  <!-- Thumbnail card + caret aimed at the knob -->
+  <path d="M11.2 4.9h11.6c1.25 0 2.25 1 2.25 2.25v6.35c0 1.25-1 2.25-2.25 2.25h-2.7L18.5 19.7 15.9 15.75H11.2c-1.25 0-2.25-1-2.25-2.25V7.15c0-1.25 1-2.25 2.25-2.25z"
+        fill="#F7FBFE" stroke="#B7C9D8" stroke-width="0.65" stroke-linejoin="round"/>
+  <!-- Sun -->
+  <circle cx="21.55" cy="8.55" r="1.65" fill="#F5B942"/>
+  <!-- Two clear mountain peaks (image/frame glyph) -->
+  <path d="M10.2 15.55h13.1L19.9 9.85 16.85 13.15 14.15 9.7z" fill="#1D4A66"/>
+  <path d="M10.2 15.55h8.15L15.55 12.15 13.55 14.05 12.05 12.45z" fill="#2F6F8C"/>
 </svg>
