@@ -13,6 +13,17 @@ I tried it on archive.org, on the computer and on a phone.
 This is how it looks on a phone. The video is Big Buck Bunny by the
 Blender Foundation, CC BY 3.0.
 
+## Why I made this
+
+On my phone, many websites do not show a small picture when I drag the
+progress bar. I only see the time, so I do not know what is in the video
+at that point. I move the bar, wait, move it again, and many times I
+lose the place where I was.
+
+Some sites do show a picture, but most of them do not. I wanted
+something that works on any site, so I made this extension. It is free,
+it does not collect any data, and it works in Firefox for Android.
+
 ```
 video-seekbar-preview/
 ├── manifest.json
