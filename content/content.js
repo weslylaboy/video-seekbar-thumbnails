@@ -59,6 +59,12 @@
     fallbackBand: true,
     fallbackBandPx: 48,
 
+    // Vidstack (and similar) lets a coarse-pointer user seek by swiping
+    // horizontally on the video surface, not only on the thin time slider.
+    // After this much horizontal movement, and more horizontal than vertical,
+    // the preview follows that gesture. 20 px matches Vidstack's own threshold.
+    surfaceScrubPx: 20,
+
     // Extra vertical hit area around a found seekbar (thin bars are hard to hit).
     mouseSlopPx: 14,
     touchSlopPx: 28,
@@ -148,6 +154,8 @@
     '.fp-timeline',                         // Flowplayer
     '.bmpui-seekbar',                       // Bitmovin
     '.vds-time-slider',                     // Vidstack
+    '[data-media-time-slider]',
+    'media-time-slider',
     'media-time-range',                     // media-chrome
     '.dplayer-bar-wrap',                    // DPlayer
     '.art-control-progress'                 // ArtPlayer
@@ -192,6 +200,25 @@
     if (el.matches('[role="slider"], input[type="range"]') &&
         !/seek|progress|scrub|timeline|time|position/i.test(text)) return false;
     return true;
+  }
+
+  /** Nearest Vidstack (or media-chrome) player root, crossing shadow hosts. */
+  function closestPlayer(video) {
+    let node = video;
+    for (let i = 0; i < 12 && node; i++, node = parentOrHost(node)) {
+      if (node.nodeType !== 1 || !node.hasAttribute) continue;
+      if (node.hasAttribute('data-media-player') ||
+          node.localName === 'media-player') return node;
+    }
+    return null;
+  }
+
+  /** True when `el` is (or is inside) a Vidstack / media-chrome time slider. */
+  function isTimeSlider(el) {
+    return !!(el && el.matches && (
+      el.matches('.vds-time-slider, [data-media-time-slider], media-time-slider, media-time-range') ||
+      el.closest('.vds-time-slider, [data-media-time-slider], media-time-slider, media-time-range')
+    ));
   }
 
   /**
@@ -758,6 +785,44 @@
       return null;
     }
 
+    /**
+     * Full-surface swipe-to-seek zone used by Vidstack on coarse pointers.
+     * Time is still mapped through the time slider (or the video width if the
+     * slider is not in the DOM yet). Null when this isn't that kind of player
+     * or metadata is not ready.
+     */
+    surfaceScrubZone(forceLookup) {
+      const v = this.video;
+      if (!Number.isFinite(v.duration) || v.duration <= 0) return null;
+      const root = closestPlayer(v);
+      if (!root || root.hasAttribute('data-no-scrub-gesture')) return null;
+      const sb = this.currentSeekbar(forceLookup);
+      const vds = isTimeSlider(sb) ||
+        !!root.querySelector('.vds-time-slider, [data-media-time-slider], media-time-slider, .vds-video-layout');
+      if (!vds) return null;
+      const provider = root.querySelector('media-provider, [data-media-provider]');
+      const vr = v.getBoundingClientRect();
+      const pr = provider ? provider.getBoundingClientRect() : vr;
+      if (Math.max(vr.width, pr.width) < CONFIG.minVideoWidth) return null;
+      let railLeft, railWidth;
+      if (sb) {
+        const r = sb.getBoundingClientRect();
+        if (r.width > 0) { railLeft = r.left; railWidth = r.width; }
+      }
+      if (railWidth == null) {
+        railLeft = pr.left;
+        railWidth = Math.max(1, pr.width);
+      }
+      return {
+        top: Math.min(vr.top, pr.top),
+        bottom: Math.max(vr.bottom, pr.bottom),
+        left: Math.min(vr.left, pr.left),
+        right: Math.max(vr.right, pr.right),
+        railLeft,
+        railWidth
+      };
+    }
+
     dispose() { this.grabber.dispose(); }
   }
 
@@ -786,6 +851,7 @@
 
       this.point = null;               // latest pointer sample {x, y, touch}
       this.pressed = false;            // a button/finger is down
+      this.pressOrigin = null;         // {x, y} where the current press began
       this.sawTouchEvents = false;
       this.active = null;              // TrackedVideo being previewed
       this.dragging = false;           // the press started on the active seekbar
@@ -875,7 +941,11 @@
       const walker = this.doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       for (let el = walker.nextNode(); el; el = walker.nextNode()) {
         const name = el.localName;
-        if (name === 'video') found.add(el);
+        if (name === 'video') {
+          // Vidstack's slider preview mounts a hidden helper <video>; don't track it.
+          const host = el.closest && el.closest('.vds-slider-video, .vds-slider-preview, .vds-slider-thumbnail, .vds-thumbnail');
+          if (!host) found.add(el);
+        }
         else if (name === 'iframe' || name === 'frame') this.maybeAdoptFrame(el);
         const shadow = getShadowRoot(el);
         if (shadow) {
@@ -934,6 +1004,7 @@
         case 'pointerdown':
           this.pressed = true;
           this.dragging = false;
+          this.pressOrigin = { x: e.clientX, y: e.clientY };
           this.scheduleScan();
           break;
         case 'pointerup':
@@ -957,13 +1028,18 @@
       }
       const t = e.touches[0];
       if (!t) return;
-      if (e.type === 'touchstart' && !this.pressed) { this.pressed = true; this.dragging = false; }
+      if (e.type === 'touchstart' && !this.pressed) {
+        this.pressed = true;
+        this.dragging = false;
+        this.pressOrigin = { x: t.clientX, y: t.clientY };
+      }
       this.sample(t.clientX, t.clientY, true, e.type === 'touchstart');
     }
 
     endPress(touch) {
       this.pressed = false;
       this.dragging = false;
+      this.pressOrigin = null;
       if (touch) this.scheduleHide(CONFIG.touchHideDelayMs);
       else this.schedule();          // mouse: re-check hover state at the release point
     }
@@ -980,12 +1056,30 @@
 
     /** Which tracked video's seekbar zone (if any) contains the point. */
     hitTest(x, y, touch, forceLookup) {
+      let surface = null;
       for (const tv of this.tracked.values()) {
         if (!tv.video.isConnected) continue;
         const z = tv.zone(touch, forceLookup);
-        if (z && x >= z.left && x <= z.right && y >= z.top && y <= z.bottom) return { tv, zone: z };
+        if (z && x >= z.left && x <= z.right && y >= z.top && y <= z.bottom) {
+          return { tv, zone: z, kind: 'rail' };
+        }
+        if (touch) {
+          const s = tv.surfaceScrubZone(forceLookup);
+          if (!surface && s && x >= s.left && x <= s.right && y >= s.top && y <= s.bottom) {
+            surface = { tv, zone: s, kind: 'surface' };
+          }
+        }
       }
-      return null;
+      return surface;
+    }
+
+    /** Vidstack starts a surface seek after a mostly-horizontal swipe. */
+    swipedHorizontally(p) {
+      const o = this.pressOrigin;
+      if (!o) return false;
+      const dx = p.x - o.x;
+      const dy = p.y - o.y;
+      return Math.abs(dx) >= CONFIG.surfaceScrubPx && Math.abs(dx) >= Math.abs(dy);
     }
 
     process() {
@@ -1000,11 +1094,26 @@
       let hit = null;
       if (this.dragging && this.active) {
         // Mid-drag the finger may drift off the thin bar vertically; stay on it.
-        const zone = this.active.zone(p.touch, false);
-        if (zone) hit = { tv: this.active, zone };
+        // Prefer the rail for time mapping and preview placement even when
+        // the drag started as a surface swipe (Vidstack maps x against the slider).
+        const zone = this.active.zone(p.touch, false) || this.active.surfaceScrubZone(false);
+        if (zone) hit = { tv: this.active, zone, kind: 'rail' };
       } else {
         hit = this.hitTest(p.x, p.y, p.touch, isDown);
-        if (hit && isDown && this.pressed) this.dragging = true;
+        // Start a drag on the rail as soon as the finger/button is down.
+        // A surface hit only counts after a mostly-horizontal swipe (isDown
+        // is only true for the pointerdown sample, so later moves use pressed).
+        if (hit && this.pressed) {
+          if (hit.kind === 'surface' && !this.swipedHorizontally(p)) return;
+          this.dragging = true;
+        } else if (hit && hit.kind === 'surface' && !this.dragging) {
+          return;
+        }
+        // Once a surface swipe is recognized, map and place using the rail.
+        if (hit && hit.kind === 'surface' && this.dragging) {
+          const rail = hit.tv.zone(p.touch, false);
+          if (rail) hit = { tv: hit.tv, zone: rail, kind: 'surface' };
+        }
       }
 
       if (!hit) {
