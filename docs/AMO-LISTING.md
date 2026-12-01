@@ -31,7 +31,7 @@ The time you see is exact. The picture is the nearest short time step, so on a v
 
 On some videos it cannot show the picture, only the time. This includes protected videos (for example Netflix or Disney+) and DASH streams (.mpd). Live videos with no end time get no preview. If a player has a very unusual layout, the picture may not line up perfectly with the bar.
 
-Source code: https://gitlab.com/weslylaboy/video-seekbar-thumbnails
+Source code: https://github.com/weslylaboy/video-seekbar-thumbnails
 
 ## Categories
 
