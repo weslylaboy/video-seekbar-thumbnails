@@ -12,9 +12,12 @@
  *   CONFIG          tunables
  *   Seekbar finding known player selectors, then generic heuristics, then a
  *                   "bottom band" over the video (for native controls)
- *   FrameGrabber    a hidden clone <video> per video that seeks and paints frames,
- *                   so the visible video is never touched; small LRU cache
- *   PreviewUI       one closed-shadow-DOM overlay per document
+ *   FrameGrabber    a clone <video> per video that seeks without touching the
+ *                   visible player. The clone lives in the preview's shadow
+ *                   root (mobile browsers often won't decode an off-DOM video).
+ *   PreviewUI       one closed-shadow-DOM overlay per document. The thumbnail
+ *                   is the clone <video> itself, not a canvas, so a tainted or
+ *                   hardware-decoded frame still displays.
  *   TrackedVideo    per-video state: seekbar lookup + hit zone + grabber
  *   DocController   per-document discovery (deep walk + MutationObserver)
  *                   and the pointer/touch listeners
@@ -34,8 +37,8 @@
     enabled: true,
     debug: false,              // true = log decisions to the console as "[vsp]"
 
-    thumbWidth: 160,           // CSS px; height follows the video's aspect ratio
-    maxPixelRatio: 2,          // cap devicePixelRatio for the thumbnail backing store
+    thumbWidth: 160,           // CSS px; never scaled by devicePixelRatio
+    maxThumbHeight: 120,       // CSS px cap, so a portrait source stays compact
 
     // Native controls (video.controls === true): the browser's seekbar lives in
     // an inaccessible UA shadow tree, so the bottom band of the video counts
@@ -87,6 +90,30 @@
   const NO_INSETS = { left: 0, right: 0 };
 
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+
+  /** Aspect ratio of a media element, then of a fallback, then 16:9. */
+  function mediaAspect(el, fallback) {
+    for (const v of [el, fallback]) {
+      if (v && v.videoWidth > 0 && v.videoHeight > 0) return v.videoWidth / v.videoHeight;
+    }
+    return 16 / 9;
+  }
+
+  /**
+   * CSS-pixel size of the thumbnail. Width is at most thumbWidth, height is
+   * at most maxThumbHeight, and the aspect ratio is preserved. devicePixelRatio
+   * is never applied: the clone is a real <video>, not a canvas backing store.
+   */
+  function thumbCssSize(aspect) {
+    const maxW = CONFIG.thumbWidth;
+    const maxH = CONFIG.maxThumbHeight;
+    let w = maxW;
+    let h = w / aspect;
+    if (h > maxH) { h = maxH; w = h * aspect; }
+    return { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) };
+  }
+
 
   /** 75.4 -> "1:15", 3725 -> "1:02:05" (hours shown when the video is >= 1 h). */
   function formatTime(sec, duration) {
@@ -201,39 +228,43 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* FrameGrabber: hidden clone video + thumbnail cache                  */
+  /* FrameGrabber: clone video, mounted in the preview so it can decode    */
   /* ------------------------------------------------------------------ */
 
   /**
    * Produces thumbnails for one video without touching it. Seeking the
    * visible video would interrupt playback and fire seek events the page
-   * reacts to, so we load the same URL into a second, off-DOM, muted
-   * <video> and seek that one instead.
+   * reacts to, so we load the same URL into a second, muted <video> and
+   * seek that one instead.
+   *
+   * The clone is attached inside the preview's closed shadow root. An
+   * off-DOM or display:none <video> often never decodes on Firefox for
+   * Android, and drawImage of a hardware-decoded frame can return a black
+   * bitmap even after 'seeked'. Showing the clone element itself avoids
+   * both problems, and still works when the canvas would be tainted
+   * (cross-origin media without CORS).
    *
    * Only the most recently requested time is processed: while a seek is in
-   * flight, newer requests overwrite `pendingKey`, and when 'seeked' fires
-   * we jump straight to the latest one. Finished frames are kept per time
-   * bucket in a small LRU of canvases.
+   * flight, newer requests overwrite `pendingKey`, and when a frame is
+   * actually presented we jump straight to the latest one.
    *
    * Modes:
-   *   'auto'  - try to capture frames
+   *   'auto'  - try to show frames from the clone
    *   'label' - capture impossible here (MediaSource, MediaStream, DRM, the
-   *             clone failing to load, seeks timing out, or drawImage throwing);
+   *             clone failing to load, or seeks timing out);
    *             the UI shows only the time.
    *
    * Cross-origin media: first try the clone with crossOrigin="anonymous".
    * If the server has no CORS headers that load fails, so retry without
-   * crossOrigin. The canvas is then "tainted", which only blocks *reading*
-   * its pixels. Drawing it on screen still works and we never read pixels,
-   * so the preview keeps working instead of dropping to label-only.
+   * crossOrigin. The clone still displays; we never read pixels from it.
    */
   class FrameGrabber {
-    constructor(video, onFrame) {
+    constructor(video, onFrame, ui) {
       this.video = video;
-      this.onFrame = onFrame;       // (canvas, key) => void
+      this.onFrame = onFrame;       // (grabber) => void: a frame of this clone is on screen
+      this.ui = ui;
       this.mode = 'auto';
       this.src = null;
-      this.cache = new Map();       // key -> canvas, in LRU order (oldest first)
       this.clone = null;
       this.cloneAbort = null;
       this.cloneReady = false;
@@ -244,6 +275,7 @@
       this.seekTimer = 0;
       this.idleTimer = 0;
       this.failures = 0;
+      this.frameGen = 0;
     }
 
     bucketSize() {
@@ -252,20 +284,13 @@
 
     keyFor(time) { return Math.round(time / this.bucketSize()); }
 
-    /** Ask for the frame at `time`. Calls onFrame with the cached canvas when one is ready. */
+    /** Ask for the frame at `time`. Calls onFrame when the clone is showing it. */
     request(time) {
       this.checkSource();
       if (this.mode !== 'auto') return;
       const key = this.keyFor(time);
       this.wantedKey = key;
       this.touchIdle();
-      const hit = this.cache.get(key);
-      if (hit) {
-        this.cache.delete(key);       // refresh LRU position
-        this.cache.set(key, hit);
-        this.onFrame(hit, key);
-        return;
-      }
       this.pendingKey = key;
       this.ensureClone();
       this.pump();
@@ -276,7 +301,6 @@
       const src = this.video.currentSrc || '';
       if (src === this.src) return;
       this.releaseClone();
-      this.clearCache();
       this.src = src;
       this.mode = 'auto';
       this.failures = 0;
@@ -307,18 +331,28 @@
     ensureClone() {
       if (this.clone || this.mode !== 'auto') return;
       if (this.crossOriginAttempt === null) {
-        // Match the page's own CORS mode if it set one; otherwise try CORS first.
-        this.crossOriginAttempt = this.video.crossOrigin || 'anonymous';
+        // We never read pixels, so a CORS-tainted clone is fine to display.
+        // Only set crossOrigin when the page did: forcing "anonymous" on a
+        // same-origin URL that doesn't send CORS headers (archive.org's
+        // /download/ file) makes the first load fail and delays the thumbnail.
+        this.crossOriginAttempt = this.video.crossOrigin || '';
       }
       const clone = this.video.ownerDocument.createElement('video');
       const abort = new AbortController();
       const opts = { signal: abort.signal };
       clone.muted = true;
+      clone.defaultMuted = true;
       clone.playsInline = true;
-      clone.preload = 'metadata';
+      clone.preload = 'auto';
+      clone.controls = false;
+      clone.disablePictureInPicture = true;
+      clone.setAttribute('playsinline', '');
+      clone.setAttribute('muted', '');
+      clone.setAttribute('disablepictureinpicture', '');
       if (this.crossOriginAttempt) clone.crossOrigin = this.crossOriginAttempt;
       clone.addEventListener('loadedmetadata', () => {
         this.cloneReady = true;
+        this.ui.sizeClone(clone, this.video);
         this.pump();
       }, opts);
       clone.addEventListener('seeked', () => this.onSeeked(), opts);
@@ -326,15 +360,21 @@
       clone.src = this.src;
       this.clone = clone;
       this.cloneAbort = abort;
+      this.ui.stageClone(clone, this.video);
       log('clone created', this.src, 'crossOrigin =', this.crossOriginAttempt);
     }
 
     onCloneError() {
       const tried = this.crossOriginAttempt;
+      const wanted = this.wantedKey;
       this.releaseClone();
       if (tried && !this.video.crossOrigin) {
         // Probably no CORS headers: retry as a plain (tainting) load.
+        // releaseClone() clears pendingKey, so put the outstanding
+        // request back or the new clone will sit at t=0 and never seek.
         this.crossOriginAttempt = '';
+        this.wantedKey = wanted;
+        this.pendingKey = wanted;
         log('clone failed with CORS, retrying without');
         this.ensureClone();
       } else {
@@ -348,9 +388,15 @@
       if (!clone || !this.cloneReady || this.seekingKey !== null || this.pendingKey === null) return;
       const key = this.pendingKey;
       this.pendingKey = null;
-      if (this.cache.has(key)) { this.pump(); return; }
       this.seekingKey = key;
       const t = clamp(key * this.bucketSize(), 0, Math.max(0, (clone.duration || this.video.duration) - 0.05));
+      // Already on this frame (for example the user scrubbed back to it).
+      if (clone.readyState >= 2 && Math.abs(clone.currentTime - t) < 0.04 && clone.videoWidth > 0) {
+        this.seekingKey = null;
+        this.present(key);
+        this.pump();
+        return;
+      }
       if (CONFIG.useFastSeek && clone.fastSeek) clone.fastSeek(t);
       else clone.currentTime = t;
       this.seekTimer = setTimeout(() => this.onSeekTimeout(), CONFIG.seekTimeoutMs);
@@ -367,48 +413,54 @@
       const key = this.seekingKey;
       this.seekingKey = null;
       if (key === null || !this.clone) return;
-      const canvas = this.paintFrame(this.clone);
-      if (!canvas) return;
+      this.waitForFrame(this.clone, () => this.present(key));
+    }
+
+    /**
+     * 'seeked' can fire before the decoder has actually painted a frame,
+     * especially on Android with hardware decoding, or when the clone is
+     * still buffering a remote file. Wait until the element reports a
+     * real intrinsic size (or until a generous timeout) before showing it.
+     */
+    waitForFrame(video, cb) {
+      const gen = ++this.frameGen;
+      let settled = false;
+      const finish = () => {
+        if (settled || gen !== this.frameGen) return;
+        settled = true;
+        cb();
+      };
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        video.requestVideoFrameCallback(() => finish());
+      }
+      const start = performance.now();
+      const tick = () => {
+        if (settled || gen !== this.frameGen) return;
+        if (video.videoWidth > 0 && video.readyState >= 2) { finish(); return; }
+        if (performance.now() - start > 8000) { finish(); return; }
+        video.ownerDocument.defaultView.requestAnimationFrame(tick);
+      };
+      tick();
+    }
+
+    present(key) {
+      const clone = this.clone;
+      if (!clone || this.mode !== 'auto') return;
+      // No intrinsic size yet: keep showing the time only, never a black box.
+      if (!clone.videoWidth || !clone.videoHeight || clone.readyState < 2) {
+        if (key === this.wantedKey && this.failures < CONFIG.maxSeekFailures) {
+          this.failures += 1;
+          this.waitForFrame(clone, () => this.present(key));
+        } else if (++this.failures >= CONFIG.maxSeekFailures) {
+          this.toLabelMode('clone never presented a frame');
+        } else {
+          this.pump();
+        }
+        return;
+      }
       this.failures = 0;
-      this.store(key, canvas);
-      // Show it if it's what the user is pointing at, or if nothing better is
-      // cached yet (intermediate frames during a fast drag).
-      if (key === this.wantedKey || !this.cache.has(this.wantedKey)) this.onFrame(canvas, key);
+      if (key === this.wantedKey || this.pendingKey === null) this.onFrame(this);
       this.pump();
-    }
-
-    /** Draw the clone's current frame into a new thumbnail canvas. */
-    paintFrame(source) {
-      const vw = source.videoWidth;
-      const vh = source.videoHeight;
-      if (!vw || !vh) return null;
-      const scale = Math.min(window.devicePixelRatio || 1, CONFIG.maxPixelRatio);
-      const canvas = this.video.ownerDocument.createElement('canvas');
-      canvas.width = Math.round(CONFIG.thumbWidth * scale);
-      canvas.height = Math.max(1, Math.round(canvas.width * vh / vw));
-      try {
-        canvas.getContext('2d').drawImage(source, 0, 0, canvas.width, canvas.height);
-      } catch (err) {
-        // Capture blocked for this media (e.g. protected content). Stop
-        // trying; keep showing the time label.
-        this.toLabelMode(`drawImage failed: ${err && err.name}`);
-        return null;
-      }
-      return canvas;
-    }
-
-    store(key, canvas) {
-      this.cache.set(key, canvas);
-      while (this.cache.size > CONFIG.cacheSize) {
-        const [oldKey, old] = this.cache.entries().next().value;
-        this.cache.delete(oldKey);
-        old.width = old.height = 0; // free the backing store promptly
-      }
-    }
-
-    clearCache() {
-      for (const c of this.cache.values()) c.width = c.height = 0;
-      this.cache.clear();
     }
 
     /** The clone holds a decoder and network buffers; drop it when unused. */
@@ -420,10 +472,13 @@
     releaseClone() {
       clearTimeout(this.seekTimer);
       clearTimeout(this.idleTimer);
+      this.frameGen += 1;
       if (this.clone) {
         this.cloneAbort.abort();
+        this.ui.unstageClone(this.clone);
         this.clone.removeAttribute('src');
         this.clone.load();             // actually releases the media resource
+        this.clone.remove();
       }
       this.clone = null;
       this.cloneAbort = null;
@@ -434,7 +489,6 @@
 
     dispose() {
       this.releaseClone();
-      this.clearCache();
     }
   }
 
@@ -443,15 +497,20 @@
   /* ------------------------------------------------------------------ */
 
   /**
-   * <vsp-preview> host with a closed shadow root holding a canvas and a time
-   * label. Inner styles are set with the CSSOM (element.style), which a
-   * page's CSP doesn't block, unlike an inline <style>. Host-level rules are in
-   * content.css.
+   * <vsp-preview> host with a closed shadow root holding the clone <video>
+   * and a time label. Inner styles are set with the CSSOM (element.style),
+   * which a page's CSP doesn't block, unlike an inline <style>. Host-level
+   * rules are in content.css.
    *
    * The host is made a manual popover when supported. showPopover() puts it
    * in the top layer, above fullscreen players and page z-index stacks. Without
    * popover support we append it inside document.fullscreenElement so it stays
    * visible in fullscreen.
+   *
+   * The image area stays hidden (time label only) until a clone has actually
+   * presented a frame, so the user never sees a black or wrongly-sized box.
+   * The clone is kept in an off-screen staging node with a real CSS size so
+   * mobile browsers will decode it; display:none would often prevent that.
    */
   class PreviewUI {
     constructor(doc) {
@@ -465,19 +524,34 @@
       this.box = doc.createElement('div');
       this.box.style.cssText =
         'box-sizing:border-box;padding:3px;border-radius:6px;background:rgba(17,17,17,.88);' +
-        'box-shadow:0 2px 10px rgba(0,0,0,.45);display:flex;flex-direction:column;align-items:center;';
-      this.canvas = doc.createElement('canvas');
-      this.canvas.style.cssText = 'display:none;border-radius:4px;background:#000;';
+        'box-shadow:0 2px 10px rgba(0,0,0,.45);display:flex;flex-direction:column;align-items:center;' +
+        'width:max-content;max-width:' + CONFIG.thumbWidth + 'px;';
+      this.wrap = doc.createElement('div');
+      this.wrap.style.cssText =
+        'display:none;overflow:hidden;border-radius:4px;line-height:0;background:transparent;';
       this.label = doc.createElement('div');
       this.label.style.cssText =
         'font:600 12px/16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff;' +
         'padding:2px 4px 0;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:center;';
-      this.box.append(this.canvas, this.label);
-      shadow.append(this.box);
+      this.debugEl = doc.createElement('div');
+      this.debugEl.style.cssText =
+        'display:none;font:10px/12px ui-monospace,Menlo,Consolas,monospace;color:#9f9;padding:2px 4px 0;' +
+        'white-space:pre-wrap;max-width:' + CONFIG.thumbWidth + 'px;word-break:break-all;';
+      this.box.append(this.wrap, this.label, this.debugEl);
+      // On-screen but invisible, with a real layout size. An off-document,
+      // display:none, or off-screen <video> often never decodes on mobile
+      // Firefox, and even desktop Firefox may delay the first frame.
+      this.stage = doc.createElement('div');
+      this.stage.setAttribute('aria-hidden', 'true');
+      this.stage.style.cssText =
+        'position:fixed;left:0;top:0;width:' + CONFIG.thumbWidth + 'px;' +
+        'height:' + CONFIG.maxThumbHeight + 'px;overflow:hidden;opacity:0;pointer-events:none;z-index:-1;';
+      shadow.append(this.box, this.stage);
 
       this.visible = false;
-      this.owner = null;   // TrackedVideo whose frames are currently on the canvas
+      this.owner = null;   // TrackedVideo whose clone is in the wrap
       this.anchor = null;  // last {x, zone} passed to show(), for repositioning
+      this.mediaReady = false;
     }
 
     setHostStyle(prop, value) { this.host.style.setProperty(prop, value, 'important'); }
@@ -492,32 +566,70 @@
       }
     }
 
+    sizeClone(clone, source) {
+      const { width, height } = thumbCssSize(mediaAspect(clone, source));
+      clone.style.cssText =
+        'display:block;width:' + width + 'px;height:' + height + 'px;' +
+        'max-width:' + CONFIG.thumbWidth + 'px;max-height:' + CONFIG.maxThumbHeight + 'px;' +
+        'object-fit:contain;background:transparent;border:0;padding:0;margin:0;';
+      this.wrap.style.width = width + 'px';
+      this.wrap.style.height = height + 'px';
+      this.wrap.style.maxWidth = CONFIG.thumbWidth + 'px';
+      this.wrap.style.maxHeight = CONFIG.maxThumbHeight + 'px';
+    }
+
+    /** Park the clone off-screen with a real CSS size so it can decode. */
+    stageClone(clone, source) {
+      this.sizeClone(clone, source);
+      if (clone.parentNode !== this.stage && clone.parentNode !== this.wrap) this.stage.append(clone);
+    }
+
+    unstageClone(clone) {
+      if (this.wrap.contains(clone)) {
+        this.wrap.style.display = 'none';
+        this.mediaReady = false;
+        if (this.owner && this.owner.grabber && this.owner.grabber.clone === clone) this.owner = null;
+      }
+      if (clone.parentNode) clone.remove();
+    }
+
     /**
-     * Get ready to show `tv`. The canvas stays hidden (label only) until the
-     * first real frame for this video arrives. A video that can't be captured
-     * never shows an empty black box, and one that can is shown as soon as a
-     * frame is ready.
+     * Get ready to show `tv`. The image area stays hidden (label only) until
+     * a frame for this video arrives, so a load that never paints can't leave
+     * a black box on screen.
      */
     prepare(tv, labelOnly) {
       if (this.owner !== tv || labelOnly) {
+        this.parkCurrent();
         this.owner = tv;
-        this.canvas.style.display = 'none';
+        this.mediaReady = false;
+        this.wrap.style.display = 'none';
       }
+      this.updateDebug(tv);
     }
 
-    /** Paint a cached thumbnail; its pixel size already matches the video's aspect ratio. */
-    drawFrame(frame) {
-      if (this.canvas.width !== frame.width || this.canvas.height !== frame.height) {
-        this.canvas.width = frame.width;
-        this.canvas.height = frame.height;
+    /** Move the previous clone back to the off-screen stage, if it's still ours. */
+    parkCurrent() {
+      const held = this.wrap.firstChild;
+      if (held) this.stage.append(held);
+    }
+
+    /** A frame is on the clone: move it into the visible box and size it. */
+    showClone(tv) {
+      const clone = tv.grabber.clone;
+      if (!clone || tv.grabber.mode !== 'auto') return;
+      this.sizeClone(clone, tv.video);
+      if (clone.parentNode !== this.wrap) {
+        this.parkCurrent();
+        this.wrap.append(clone);
       }
-      this.canvas.style.width = `${CONFIG.thumbWidth}px`;
-      this.canvas.style.height = `${Math.round(CONFIG.thumbWidth * frame.height / frame.width)}px`;
-      this.canvas.getContext('2d').drawImage(frame, 0, 0);
-      if (this.canvas.style.display !== 'block') {
-        this.canvas.style.display = 'block';
-        if (this.visible) this.position(); // the box just got taller
+      this.owner = tv;
+      this.mediaReady = true;
+      if (this.wrap.style.display !== 'block') {
+        this.wrap.style.display = 'block';
+        if (this.visible) this.position();
       }
+      this.updateDebug(tv);
     }
 
     /**
@@ -531,9 +643,11 @@
       if (!this.visible) { this.setHostStyle('display', 'block'); this.visible = true; }
       this.anchor = { x, zone };
       this.position();
+      this.updateDebug(this.owner);
     }
 
     position() {
+      if (!this.anchor) return;
       const { x, zone } = this.anchor;
       const win = this.doc.defaultView;
       const vw = this.doc.documentElement.clientWidth || win.innerWidth;
@@ -548,10 +662,33 @@
       this.setHostStyle('transform', `translate(${Math.round(left)}px, ${Math.round(top)}px)`);
     }
 
+    updateDebug(tv) {
+      if (!CONFIG.debug) {
+        this.debugEl.style.display = 'none';
+        return;
+      }
+      this.debugEl.style.display = 'block';
+      const g = tv && tv.grabber;
+      const c = g && g.clone;
+      const err = c && c.error ? (c.error.code + ':' + (c.error.message || '')) : 'none';
+      const lines = [
+        'mode=' + ((g && g.mode) || 'n/a') + (this.mediaReady ? ' shown=video' : ' shown=label'),
+        c
+          ? 'rs=' + c.readyState + ' ' + c.videoWidth + 'x' + c.videoHeight +
+            ' t=' + (c.currentTime || 0).toFixed(2) + ' err=' + err
+          : 'clone=none'
+      ];
+      this.debugEl.textContent = lines.join('\n');
+      if (this.visible) this.position();
+    }
+
     hide() {
       if (!this.visible) return;
       this.visible = false;
       this.setHostStyle('display', 'none');
+      this.wrap.style.display = 'none';
+      this.mediaReady = false;
+      this.parkCurrent();
       if (this.usePopover && this.host.matches(':popover-open')) this.host.hidePopover();
     }
 
@@ -570,7 +707,7 @@
       this.video = video;
       this.seekbar = null;
       this.seekbarCheckedAt = 0;
-      this.grabber = new FrameGrabber(video, (canvas) => controller.onFrame(this, canvas));
+      this.grabber = new FrameGrabber(video, () => controller.onFrame(this), controller.ui);
     }
 
     /** Re-run findSeekbar when the cached one is gone, or every 2 s while none is known. */
@@ -901,10 +1038,10 @@
       if (!labelOnly) tv.grabber.request(time);
     }
 
-    /** Grabber callback: a frame for `tv` is ready. */
-    onFrame(tv, canvas) {
+    /** Grabber callback: the clone for `tv` is showing the requested frame. */
+    onFrame(tv) {
       if (this.active !== tv || !this.ui.visible || tv.grabber.mode !== 'auto') return;
-      this.ui.drawFrame(canvas);
+      this.ui.showClone(tv);
     }
 
     scheduleHide(delay) {
