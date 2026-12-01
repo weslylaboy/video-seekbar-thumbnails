@@ -35,7 +35,7 @@
 
   const CONFIG = {
     enabled: true,
-    debug: true,               // 0.1.4: on for the HLS / MediaSource test (HUD + console). Set false to hide.
+    debug: false,              // set true to show the green HUD and preview diagnostics
 
     thumbWidth: 160,           // CSS px; never scaled by devicePixelRatio
     maxThumbHeight: 120,       // CSS px cap, so a portrait source stays compact
@@ -90,7 +90,7 @@
   const log = (...args) => { if (CONFIG.debug) console.debug('[vsp]', ...args); };
 
   // Shown in the on-screen HUD. Keep in sync with manifest.json.
-  const EXT_VERSION = '0.1.4';
+  const EXT_VERSION = '0.1.5';
 
 
   // Marks a document as handled so a parent frame's script and the frame's

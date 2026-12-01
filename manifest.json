@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Video Seekbar Preview",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Shows a thumbnail of the frame under your finger or mouse when you hover or drag a video's seekbar. Works on desktop Firefox and Firefox for Android.",
   "icons": {
     "48": "icons/icon.svg",
