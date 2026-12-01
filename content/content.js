@@ -35,7 +35,7 @@
 
   const CONFIG = {
     enabled: true,
-    debug: true,               // 0.1.3: on for the mobile test (HUD + console). Set false to hide.
+    debug: true,               // 0.1.4: on for the HLS / MediaSource test (HUD + console). Set false to hide.
 
     thumbWidth: 160,           // CSS px; never scaled by devicePixelRatio
     maxThumbHeight: 120,       // CSS px cap, so a portrait source stays compact
@@ -77,6 +77,7 @@
     minBucketSec: 0.25,        //   clamp(duration / 200, min, max) seconds
     cacheSize: 40,             // thumbnails kept per video (LRU)
     seekTimeoutMs: 4000,       // a clone seek that never finishes counts as a failure
+    hlsSeekTimeoutMs: 8000,    // first HLS segment can be slower than a file seek
     maxSeekFailures: 3,        // ...after this many, switch that video to label-only
     cloneIdleMs: 30000,        // release the hidden clone after this much inactivity
     useFastSeek: false,        // true = keyframe seeks (faster, less exact frames)
@@ -89,7 +90,7 @@
   const log = (...args) => { if (CONFIG.debug) console.debug('[vsp]', ...args); };
 
   // Shown in the on-screen HUD. Keep in sync with manifest.json.
-  const EXT_VERSION = '0.1.3';
+  const EXT_VERSION = '0.1.4';
 
 
   // Marks a document as handled so a parent frame's script and the frame's
@@ -228,6 +229,19 @@
     return false;
   }
 
+  /** Our own staging / preview <video>, which must never be tracked as a page video. */
+  function isOwnPreviewVideo(el) {
+    if (!el) return false;
+    try { if (el.hasAttribute && el.hasAttribute('data-vsp-clone')) return true; } catch (_) { /* ignore */ }
+    let node = el;
+    for (let i = 0; i < 8 && node; i++, node = parentOrHost(node)) {
+      if (node.nodeType !== 1) continue;
+      const name = node.localName;
+      if (name === 'vsp-preview' || name === 'vsp-debug') return true;
+    }
+    return false;
+  }
+
   /** True when `el` is (or is inside) a Vidstack / media-chrome time slider. */
   function isTimeSlider(el) {
     return !!(el && el.matches && (
@@ -270,6 +284,226 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Media discovery: recover HLS/DASH/thumbnail URLs behind a blob: src  */
+  /* ------------------------------------------------------------------ */
+
+  function urlForHud(url) {
+    if (!url) return '-';
+    try {
+      const u = new URL(url, document.baseURI || location.href);
+      return u.host + u.pathname;
+    } catch (_) {
+      return String(url).split('?')[0].replace(/^https?:\/\//, '');
+    }
+  }
+
+  function kindOfUrl(url) {
+    if (window.__vspHook && typeof window.__vspHook.kindOf === 'function') {
+      return window.__vspHook.kindOf(url);
+    }
+    if (!url) return null;
+    const u = String(url).split('#')[0];
+    if (/\.m3u8(?:$|\?)/i.test(u)) return 'hls';
+    if (/\.mpd(?:$|\?)/i.test(u)) return 'dash';
+    if (/\.vtt(?:$|\?)/i.test(u) && /thumb|sprite|storyboard|preview/i.test(u)) return 'thumbs';
+    return null;
+  }
+
+  /**
+   * Fetch a URL with the page's own fetch when Firefox's wrappedJSObject is
+   * available, so cookies, the Referer, and CORS match the player. Fall back
+   * to the content-script fetch if that throws.
+   */
+  function pageFetch(url, asText) {
+    const creds = { method: 'GET', credentials: 'include', mode: 'cors' };
+    const isolated = () => fetch(url, creds).then((res) => {
+      if (!res.ok) throw new Error('http ' + res.status);
+      return asText ? res.text() : res.arrayBuffer();
+    });
+    const intoHere = (data) => {
+      if (asText) return String(data);
+      // Copy a page-world ArrayBuffer into this compartment so hls.js can parse it.
+      const raw = (data && data.wrappedJSObject) ? data.wrappedJSObject : data;
+      const src = new Uint8Array(raw);
+      const out = new Uint8Array(src.byteLength);
+      out.set(src);
+      return out.buffer;
+    };
+    try {
+      const w = window.wrappedJSObject;
+      if (w && typeof w.Function === 'function') {
+        const body = asText
+          ? 'return fetch(u,{method:"GET",credentials:"include",mode:"cors"}).then(function(r){if(!r.ok)throw new Error("http "+r.status);return r.text();});'
+          : 'return fetch(u,{method:"GET",credentials:"include",mode:"cors"}).then(function(r){if(!r.ok)throw new Error("http "+r.status);return r.arrayBuffer();});';
+        const fn = new w.Function('u', body);
+        return Promise.resolve(fn(url)).then(intoHere).catch((err) => {
+          log('page fetch failed, retrying isolated', urlForHud(url), err && err.message);
+          return isolated();
+        });
+      }
+    } catch (err) {
+      log('page fetch threw', err && err.message);
+    }
+    return isolated();
+  }
+
+  /** hls.js loader that uses pageFetch so the page's cookies and tokens still work. */
+  class PageHlsLoader {
+    constructor(config) {
+      this.config = config || {};
+      this.stats = {
+        aborted: false, loaded: 0, retry: 0, total: 0, chunkCount: 0, bwEstimate: 0,
+        loading: { start: 0, first: 0, end: 0 },
+        parsing: { start: 0, end: 0 },
+        buffering: { start: 0, first: 0, end: 0 }
+      };
+      this.callbacks = null;
+      this.context = null;
+      this._gen = 0;
+    }
+    load(context, config, callbacks) {
+      this.context = context;
+      this.callbacks = callbacks;
+      this.stats.loading.start = performance.now();
+      this.stats.aborted = false;
+      this._gen += 1;
+      const gen = this._gen;
+      const url = context.url;
+      if (window.__vspHook && window.__vspHook.record) window.__vspHook.record(url);
+      const asText = context.responseType !== 'arraybuffer';
+      pageFetch(url, asText).then((data) => {
+        if (this.stats.aborted || gen !== this._gen) return;
+        this.stats.loading.first = this.stats.loading.first || performance.now();
+        this.stats.loading.end = performance.now();
+        const len = data && (data.byteLength != null ? data.byteLength : (data.length || 0));
+        this.stats.loaded = len;
+        this.stats.total = len;
+        callbacks.onSuccess({ url, data }, this.stats, context, null);
+      }).catch((err) => {
+        if (this.stats.aborted || gen !== this._gen) return;
+        this.stats.loading.end = performance.now();
+        callbacks.onError({ code: 0, text: String((err && err.message) || err) }, context, null);
+      });
+    }
+    abort() {
+      this._gen += 1;
+      this.stats.aborted = true;
+      if (this.callbacks && this.callbacks.onAbort) {
+        try { this.callbacks.onAbort(this.stats, this.context, null); } catch (_) { /* ignore */ }
+      }
+    }
+    destroy() { this.abort(); this.callbacks = null; }
+  }
+
+  function parseVttTime(stamp) {
+    const p = String(stamp).trim().split(':');
+    let h = 0, m = 0, sec = 0;
+    if (p.length === 3) { h = +p[0]; m = +p[1]; sec = +p[2]; }
+    else if (p.length === 2) { m = +p[0]; sec = +p[1]; }
+    else sec = +p[0];
+    return h * 3600 + m * 60 + sec;
+  }
+
+  function parseVttThumbs(text, baseUrl) {
+    const cues = [];
+    const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (!/-->/.test(lines[i])) continue;
+      const m = lines[i].match(/((?:\d+:)?\d+:\d+(?:\.\d+)?)\s*-->\s*((?:\d+:)?\d+:\d+(?:\.\d+)?)/);
+      if (!m) continue;
+      const start = parseVttTime(m[1]);
+      const end = parseVttTime(m[2]);
+      let payload = '';
+      i += 1;
+      while (i < lines.length && lines[i].trim()) { payload += lines[i].trim(); i += 1; }
+      payload = payload.replace(/^<|>$/g, '');
+      if (!payload) continue;
+      let src = payload, xywh = null;
+      const hash = payload.indexOf('#xywh=');
+      if (hash >= 0) {
+        src = payload.slice(0, hash).trim();
+        xywh = payload.slice(hash + 6).split(',').map(Number);
+        if (xywh.length !== 4 || xywh.some((n) => !Number.isFinite(n))) xywh = null;
+      }
+      try { src = new URL(src, baseUrl).href; } catch (_) { /* keep raw */ }
+      cues.push({ start, end, src, xywh });
+    }
+    return cues;
+  }
+
+  function discoverForVideo(video) {
+    const hls = [], dash = [], thumbs = [];
+    const add = (url) => {
+      if (!url || typeof url !== 'string') return;
+      if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('javascript:')) return;
+      const k = kindOfUrl(url);
+      if (k === 'hls') hls.push(url);
+      else if (k === 'dash') dash.push(url);
+      else if (k === 'thumbs') thumbs.push(url);
+    };
+    try { if (window.__vspHook && window.__vspHook.scanPerformance) window.__vspHook.scanPerformance(); } catch (_) { /* ignore */ }
+    const hook = window.__vspHook;
+    if (hook) {
+      (hook.urls || []).forEach((x) => add(x.url));
+      (hook.thumbs || []).forEach((x) => add(x.url));
+    }
+    const inspect = (el) => {
+      if (!el || !el.getAttribute) return;
+      ['src', 'data-src', 'data-hls', 'data-thumbnails', 'thumbnails', 'href'].forEach((a) => {
+        try { add(el.getAttribute(a)); } catch (_) { /* ignore */ }
+      });
+      try { if (typeof el.src === 'string') add(el.src); } catch (_) { /* ignore */ }
+    };
+    inspect(video);
+    if (video && video.querySelectorAll) {
+      const nodes = video.querySelectorAll('source, track, [src], [data-src], [data-thumbnails]');
+      for (let i = 0; i < nodes.length; i++) inspect(nodes[i]);
+    }
+    const root = closestPlayer(video);
+    if (root) {
+      inspect(root);
+      try {
+        const raw = root.wrappedJSObject || root;
+        if (raw && typeof raw.src === 'string') add(raw.src);
+        const state = raw && raw.$state;
+        if (state) {
+          try {
+            const s = state.src;
+            const val = typeof s === 'function' ? s() : s;
+            if (typeof val === 'string') add(val);
+            else if (val && typeof val.src === 'string') add(val.src);
+          } catch (_) { /* ignore */ }
+          try {
+            const t = state.thumbnails;
+            const val = typeof t === 'function' ? t() : t;
+            if (typeof val === 'string') add(val);
+          } catch (_) { /* ignore */ }
+        }
+      } catch (_) { /* ignore */ }
+      if (root.querySelectorAll) {
+        const nodes = root.querySelectorAll(
+          'source, track, [src], [data-src], [data-thumbnails], .vds-thumbnail, media-thumbnail, media-slider-thumbnail'
+        );
+        for (let i = 0; i < nodes.length; i++) inspect(nodes[i]);
+      }
+    }
+    const prefer = (list) => {
+      if (!list.length) return null;
+      const uniq = [];
+      for (let i = 0; i < list.length; i++) if (uniq.indexOf(list[i]) < 0) uniq.push(list[i]);
+      const master = uniq.filter((u) => /master|index|playlist|manifest/i.test(u));
+      return master[0] || uniq[0];
+    };
+    return { hls: prefer(hls), dash: prefer(dash), thumbs: prefer(thumbs) };
+  }
+
+  function getHlsCtor() {
+    if (typeof Hls !== 'undefined' && Hls) return Hls;
+    if (typeof window !== 'undefined' && window.Hls) return window.Hls;
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
   /* FrameGrabber: clone video, mounted in the preview so it can decode    */
   /* ------------------------------------------------------------------ */
 
@@ -303,11 +537,21 @@
   class FrameGrabber {
     constructor(video, onFrame, ui) {
       this.video = video;
-      this.onFrame = onFrame;       // (grabber) => void: a frame of this clone is on screen
+      this.onFrame = onFrame;
       this.ui = ui;
       this.mode = 'auto';
       this.src = null;
+      this.sourceKey = null;
+      this.hlsUrl = null;
+      this.dashUrl = null;
+      this.thumbsUrl = null;
+      this.hls = null;
+      this.hlsState = '-';
+      this.hlsLevel = '-';
       this.clone = null;
+      this.thumbEl = null;
+      this.thumbImg = null;
+      this.thumbCues = null;
       this.cloneAbort = null;
       this.cloneReady = false;
       this.crossOriginAttempt = null;
@@ -316,8 +560,19 @@
       this.wantedKey = null;
       this.seekTimer = 0;
       this.idleTimer = 0;
+      this.discoverTimer = 0;
+      this.discoveryTries = 0;
       this.failures = 0;
       this.frameGen = 0;
+      this._onUrl = () => {
+        try {
+          this.checkSource();
+          if (this.pendingKey !== null && this.mode === 'auto') this.ensureClone();
+        } catch (_) { /* ignore */ }
+      };
+      if (window.__vspHook && window.__vspHook.listeners) {
+        window.__vspHook.listeners.push(this._onUrl);
+      }
     }
 
     bucketSize() {
@@ -325,6 +580,17 @@
     }
 
     keyFor(time) { return Math.round(time / this.bucketSize()); }
+
+    isMseSrc() { return /^blob:/i.test(this.src || ''); }
+
+    debugInfo() {
+      return {
+        manifest: urlForHud(this.hlsUrl || this.dashUrl || ''),
+        thumbs: this.thumbsUrl ? urlForHud(this.thumbsUrl) : 'no',
+        hls: this.hlsState || '-',
+        level: this.hlsLevel || '-'
+      };
+    }
 
     /** Ask for the frame at `time`. Calls onFrame when the clone is showing it. */
     request(time) {
@@ -341,47 +607,93 @@
     /** Reset everything if the page switched the video to a different source. */
     checkSource() {
       const src = this.video.currentSrc || '';
-      if (src === this.src) return;
-      this.releaseClone();
+      const found = discoverForVideo(this.video);
+      const key = src + '\n' + (found.hls || '') + '\n' + (found.thumbs || '') + '\n' + (found.dash || '');
+      if (key === this.sourceKey) return;
+      this.sourceKey = key;
       this.src = src;
+      this.hlsUrl = found.hls;
+      this.dashUrl = found.dash;
+      this.thumbsUrl = found.thumbs;
+      const reason = this.unsupportedReason();
+      if (reason) { this.toLabelMode(reason); return; }
+      // A MediaSource blob may appear before we've seen the manifest; stay in
+      // auto and let ensureClone wait / retry discovery.
+      this.releaseClone();
       this.mode = 'auto';
       this.failures = 0;
+      this.discoveryTries = 0;
       this.crossOriginAttempt = null;
-      const reason = this.unsupportedReason();
-      if (reason) this.toLabelMode(reason);
+      this.hlsState = this.thumbsUrl ? 'thumbs' : (this.hlsUrl ? 'found' : (this.dashUrl ? 'dash (not loaded)' : (this.isMseSrc() ? 'waiting for manifest' : 'file')));
     }
 
     unsupportedReason() {
       const v = this.video;
       if (v.srcObject) return 'MediaStream source';
       if (v.mediaKeys) return 'DRM (EME) protected';
-      if (!this.src) return 'no source URL';
-      // blob: URLs are tried too. A plain Blob/File URL loads fine in a
-      // clone. A MediaSource URL (HLS/DASH players) can feed only one element,
-      // so the clone gets an 'error' and onCloneError switches to label-only.
-      // The page's own playback isn't affected.
       return null;
     }
 
     toLabelMode(reason) {
+      if (this.mode === 'label' && this.hlsState && this.hlsState.indexOf('error') < 0) {
+        this.hlsState = this.hlsState;
+      }
+      if (reason && this.hlsState === '-') this.hlsState = 'label: ' + reason;
+      else if (reason && this.hlsState === 'waiting for manifest') this.hlsState = 'label: ' + reason;
+      else if (reason && this.hlsState === 'found') this.hlsState = 'error: ' + reason;
       if (this.mode === 'label') return;
       this.mode = 'label';
-      log('label-only mode:', reason, this.src);
+      log('label-only mode:', reason, this.src, this.hlsUrl);
       this.releaseClone();
     }
 
     ensureClone() {
-      if (this.clone || this.mode !== 'auto') return;
+      if (this.clone || this.thumbEl || this.mode !== 'auto') return;
+      if (this.thumbsUrl) { this.ensureThumbs(); return; }
+      if (this.hlsUrl) { this.ensureHls(); return; }
+      if (this.isMseSrc() || !this.src) {
+        const found = discoverForVideo(this.video);
+        this.hlsUrl = found.hls;
+        this.thumbsUrl = found.thumbs;
+        this.dashUrl = found.dash;
+        this.sourceKey = (this.src || '') + '\n' + (this.hlsUrl || '') + '\n' + (this.thumbsUrl || '') + '\n' + (this.dashUrl || '');
+        if (this.thumbsUrl) { this.ensureThumbs(); return; }
+        if (this.hlsUrl) { this.ensureHls(); return; }
+        if (this.dashUrl) {
+          this.hlsState = 'dash (not loaded)';
+          this.toLabelMode('DASH manifest, no dash.js');
+          return;
+        }
+        this.hlsState = 'waiting for manifest';
+        this.discoveryTries += 1;
+        if (this.discoveryTries > 12) {
+          this.toLabelMode('no HLS manifest found for MediaSource');
+          return;
+        }
+        clearTimeout(this.discoverTimer);
+        this.discoverTimer = setTimeout(() => {
+          this.discoverTimer = 0;
+          if (!this.clone && !this.thumbEl && this.mode === 'auto') this.ensureClone();
+        }, 300);
+        return;
+      }
+      this.hlsState = 'file';
       if (this.crossOriginAttempt === null) {
-        // We never read pixels, so a CORS-tainted clone is fine to display.
-        // Only set crossOrigin when the page did: forcing "anonymous" on a
-        // same-origin URL that doesn't send CORS headers (archive.org's
-        // /download/ file) makes the first load fail and delays the thumbnail.
         this.crossOriginAttempt = this.video.crossOrigin || '';
       }
+      const clone = this.makeVideoEl();
+      if (this.crossOriginAttempt) clone.crossOrigin = this.crossOriginAttempt;
+      clone.src = this.src;
+      this.clone = clone;
+      this.ui.stageClone(clone, this.video);
+      log('clone created', this.src, 'crossOrigin =', this.crossOriginAttempt);
+    }
+
+    makeVideoEl() {
       const clone = this.video.ownerDocument.createElement('video');
       const abort = new AbortController();
       const opts = { signal: abort.signal };
+      this.cloneAbort = abort;
       clone.muted = true;
       clone.defaultMuted = true;
       clone.playsInline = true;
@@ -391,7 +703,7 @@
       clone.setAttribute('playsinline', '');
       clone.setAttribute('muted', '');
       clone.setAttribute('disablepictureinpicture', '');
-      if (this.crossOriginAttempt) clone.crossOrigin = this.crossOriginAttempt;
+      clone.setAttribute('data-vsp-clone', '');
       clone.addEventListener('loadedmetadata', () => {
         this.cloneReady = true;
         this.ui.sizeClone(clone, this.video);
@@ -399,21 +711,118 @@
       }, opts);
       clone.addEventListener('seeked', () => this.onSeeked(), opts);
       clone.addEventListener('error', () => this.onCloneError(), opts);
-      clone.src = this.src;
+      return clone;
+    }
+
+    pageHlsApi() {
+      try {
+        const w = window.wrappedJSObject;
+        return w && w.__vspPageHls ? w.__vspPageHls : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    callPageHls(method, el, a, b) {
+      const w = window.wrappedJSObject;
+      const api = this.pageHlsApi();
+      if (!w || !api) throw new Error('page hls missing');
+      const fn = new w.Function('api', 'method', 'el', 'a', 'b', 'return api[method](el, a, b);');
+      const pageEl = el.wrappedJSObject || el;
+      return fn(api, method, pageEl, a, b);
+    }
+
+    syncHlsInfoFromClone() {
+      const clone = this.clone;
+      if (!clone) return;
+      let state = '', level = '';
+      try { state = clone.getAttribute('data-vsp-hls') || ''; } catch (_) { /* ignore */ }
+      try { level = clone.getAttribute('data-vsp-hls-level') || ''; } catch (_) { /* ignore */ }
+      if (!state) {
+        try {
+          const info = this.callPageHls('info', clone);
+          const raw = info && info.wrappedJSObject ? info.wrappedJSObject : info;
+          if (raw) {
+            state = raw.state || state;
+            level = raw.level || level;
+          }
+        } catch (_) { /* ignore */ }
+      }
+      if (level) this.hlsLevel = level;
+      if (state) {
+        this.hlsState = state;
+        if (state.indexOf('error:') === 0 && this.mode === 'auto') {
+          this.toLabelMode('hls fatal: ' + state.slice(6));
+        }
+      }
+    }
+
+    ensureHls() {
+      const api = this.pageHlsApi();
+      let supported = false;
+      try { supported = !!(api && api.supported); } catch (_) { /* ignore */ }
+      if (!supported) {
+        this.toLabelMode('hls.js not available');
+        return;
+      }
+      const clone = this.makeVideoEl();
       this.clone = clone;
-      this.cloneAbort = abort;
+      this.hlsState = 'loading';
       this.ui.stageClone(clone, this.video);
-      log('clone created', this.src, 'crossOrigin =', this.crossOriginAttempt);
+      // Flag so releaseClone talks to the page-world instance (there is no
+      // isolated-world Hls object to destroy).
+      this.hls = { page: true };
+      const onHlsEvent = () => {
+        this.syncHlsInfoFromClone();
+        this.ui.sizeClone(clone, this.video);
+      };
+      clone.addEventListener('vsp-hls', onHlsEvent, { signal: this.cloneAbort.signal });
+      log('hls.js (page) loading', urlForHud(this.hlsUrl));
+      try {
+        this.callPageHls('start', clone, this.hlsUrl);
+        this.syncHlsInfoFromClone();
+      } catch (err) {
+        this.toLabelMode('hls start failed: ' + String((err && err.message) || err).slice(0, 40));
+      }
+    }
+
+    ensureThumbs() {
+      this.hlsState = 'thumbs loading';
+      const doc = this.video.ownerDocument;
+      const box = doc.createElement('div');
+      const img = doc.createElement('img');
+      img.alt = '';
+      img.decoding = 'async';
+      box.append(img);
+      this.thumbEl = box;
+      this.thumbImg = img;
+      this.thumbCues = [];
+      this.ui.stageClone(box, this.video);
+      pageFetch(this.thumbsUrl, true).then((text) => {
+        if (this.thumbEl !== box) return;
+        this.thumbCues = parseVttThumbs(text, this.thumbsUrl);
+        this.cloneReady = true;
+        this.hlsState = 'thumbs:' + this.thumbCues.length;
+        this.pump();
+      }).catch((err) => {
+        log('thumbs failed', err && err.message);
+        this.thumbsUrl = null;
+        this.hlsState = 'thumbs error';
+        if (this.thumbEl === box) {
+          this.thumbEl = null;
+          this.thumbImg = null;
+          try { box.remove(); } catch (_) { /* ignore */ }
+        }
+        if (this.mode === 'auto') this.ensureClone();
+      });
     }
 
     onCloneError() {
+      if (this.hls) return; // hls.js reports through Events.ERROR
       const tried = this.crossOriginAttempt;
       const wanted = this.wantedKey;
       this.releaseClone();
       if (tried && !this.video.crossOrigin) {
-        // Probably no CORS headers: retry as a plain (tainting) load.
-        // releaseClone() clears pendingKey, so put the outstanding
-        // request back or the new clone will sit at t=0 and never seek.
         this.crossOriginAttempt = '';
         this.wantedKey = wanted;
         this.pendingKey = wanted;
@@ -426,13 +835,17 @@
 
     /** Start the next seek if the clone is idle and something is pending. */
     pump() {
+      if (this.mode !== 'auto') return;
+      if (this.thumbEl && this.thumbCues) {
+        this.pumpThumb();
+        return;
+      }
       const clone = this.clone;
       if (!clone || !this.cloneReady || this.seekingKey !== null || this.pendingKey === null) return;
       const key = this.pendingKey;
       this.pendingKey = null;
       this.seekingKey = key;
       const t = clamp(key * this.bucketSize(), 0, Math.max(0, (clone.duration || this.video.duration) - 0.05));
-      // Already on this frame (for example the user scrubbed back to it).
       if (clone.readyState >= 2 && Math.abs(clone.currentTime - t) < 0.04 && clone.videoWidth > 0) {
         this.seekingKey = null;
         this.present(key);
@@ -441,7 +854,44 @@
       }
       if (CONFIG.useFastSeek && clone.fastSeek) clone.fastSeek(t);
       else clone.currentTime = t;
-      this.seekTimer = setTimeout(() => this.onSeekTimeout(), CONFIG.seekTimeoutMs);
+      const timeout = this.hls ? CONFIG.hlsSeekTimeoutMs : CONFIG.seekTimeoutMs;
+      this.seekTimer = setTimeout(() => this.onSeekTimeout(), timeout);
+    }
+
+    pumpThumb() {
+      if (this.seekingKey !== null || this.pendingKey === null || !this.thumbCues.length) return;
+      const key = this.pendingKey;
+      this.pendingKey = null;
+      this.seekingKey = key;
+      const t = clamp(key * this.bucketSize(), 0, Math.max(0, this.video.duration - 0.05));
+      let cue = null;
+      for (let i = 0; i < this.thumbCues.length; i++) {
+        const c = this.thumbCues[i];
+        if (t >= c.start && t < c.end) { cue = c; break; }
+      }
+      if (!cue) {
+        let best = 0, bestD = Infinity;
+        for (let i = 0; i < this.thumbCues.length; i++) {
+          const mid = (this.thumbCues[i].start + this.thumbCues[i].end) / 2;
+          const d = Math.abs(mid - t);
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        cue = this.thumbCues[best];
+      }
+      const img = this.thumbImg;
+      const apply = () => {
+        this.ui.sizeThumb(this.thumbEl, cue.xywh, img);
+        this.seekingKey = null;
+        this.present(key);
+        this.pump();
+      };
+      if (img.src !== cue.src) {
+        img.onload = () => apply();
+        img.onerror = () => { this.seekingKey = null; this.pump(); };
+        img.src = cue.src;
+      } else {
+        apply();
+      }
     }
 
     onSeekTimeout() {
@@ -486,9 +936,15 @@
     }
 
     present(key) {
+      if (this.mode !== 'auto') return;
+      if (this.thumbEl) {
+        this.failures = 0;
+        if (key === this.wantedKey || this.pendingKey === null) this.onFrame(this);
+        this.pump();
+        return;
+      }
       const clone = this.clone;
-      if (!clone || this.mode !== 'auto') return;
-      // No intrinsic size yet: keep showing the time only, never a black box.
+      if (!clone) return;
       if (!clone.videoWidth || !clone.videoHeight || clone.readyState < 2) {
         if (key === this.wantedKey && this.failures < CONFIG.maxSeekFailures) {
           this.failures += 1;
@@ -514,15 +970,31 @@
     releaseClone() {
       clearTimeout(this.seekTimer);
       clearTimeout(this.idleTimer);
+      clearTimeout(this.discoverTimer);
       this.frameGen += 1;
+      if (this.hls) {
+        if (this.clone && this.hls.page) {
+          try { this.callPageHls('destroy', this.clone); } catch (_) { /* ignore */ }
+        } else {
+          try { this.hls.stopLoad(); } catch (_) { /* ignore */ }
+          try { this.hls.destroy(); } catch (_) { /* ignore */ }
+        }
+        this.hls = null;
+      }
       if (this.clone) {
-        this.cloneAbort.abort();
+        if (this.cloneAbort) this.cloneAbort.abort();
         this.ui.unstageClone(this.clone);
-        this.clone.removeAttribute('src');
-        this.clone.load();             // actually releases the media resource
+        try { this.clone.removeAttribute('src'); this.clone.load(); } catch (_) { /* ignore */ }
         this.clone.remove();
       }
+      if (this.thumbEl) {
+        this.ui.unstageClone(this.thumbEl);
+        this.thumbEl.remove();
+      }
       this.clone = null;
+      this.thumbEl = null;
+      this.thumbImg = null;
+      this.thumbCues = null;
       this.cloneAbort = null;
       this.cloneReady = false;
       this.seekingKey = null;
@@ -530,6 +1002,10 @@
     }
 
     dispose() {
+      if (window.__vspHook && window.__vspHook.listeners && this._onUrl) {
+        const i = window.__vspHook.listeners.indexOf(this._onUrl);
+        if (i >= 0) window.__vspHook.listeners.splice(i, 1);
+      }
       this.releaseClone();
     }
   }
@@ -620,6 +1096,32 @@
       this.wrap.style.maxHeight = CONFIG.maxThumbHeight + 'px';
     }
 
+    /** Crop a storyboard sprite (or fit a single thumbnail image) into the wrap. */
+    sizeThumb(box, xywh, img) {
+      const aspect = (xywh && xywh[3]) ? (xywh[2] / xywh[3]) : mediaAspect(img, null);
+      const { width, height } = thumbCssSize(aspect);
+      box.style.cssText =
+        'display:block;position:relative;overflow:hidden;width:' + width + 'px;height:' + height + 'px;' +
+        'max-width:' + CONFIG.thumbWidth + 'px;max-height:' + CONFIG.maxThumbHeight + 'px;background:#000;';
+      if (img && xywh && xywh[2] && xywh[3]) {
+        const scaleX = width / xywh[2];
+        const scaleY = height / xywh[3];
+        const natW = img.naturalWidth || (xywh[0] + xywh[2]);
+        const natH = img.naturalHeight || (xywh[1] + xywh[3]);
+        img.style.cssText =
+          'position:absolute;max-width:none;max-height:none;border:0;padding:0;margin:0;' +
+          'left:' + Math.round(-xywh[0] * scaleX) + 'px;top:' + Math.round(-xywh[1] * scaleY) + 'px;' +
+          'width:' + Math.round(natW * scaleX) + 'px;height:' + Math.round(natH * scaleY) + 'px;';
+      } else if (img) {
+        img.style.cssText =
+          'display:block;width:' + width + 'px;height:' + height + 'px;object-fit:contain;border:0;padding:0;margin:0;';
+      }
+      this.wrap.style.width = width + 'px';
+      this.wrap.style.height = height + 'px';
+      this.wrap.style.maxWidth = CONFIG.thumbWidth + 'px';
+      this.wrap.style.maxHeight = CONFIG.maxThumbHeight + 'px';
+    }
+
     /** Park the clone off-screen with a real CSS size so it can decode. */
     stageClone(clone, source) {
       this.sizeClone(clone, source);
@@ -646,6 +1148,7 @@
         this.owner = tv;
         this.mediaReady = false;
         this.wrap.style.display = 'none';
+        this.host.setAttribute('data-vsp-shown', 'label');
       }
       this.updateDebug(tv);
     }
@@ -658,15 +1161,18 @@
 
     /** A frame is on the clone: move it into the visible box and size it. */
     showClone(tv) {
-      const clone = tv.grabber.clone;
-      if (!clone || tv.grabber.mode !== 'auto') return;
-      this.sizeClone(clone, tv.video);
+      const g = tv.grabber;
+      const clone = g && (g.thumbEl || g.clone);
+      if (!clone || g.mode !== 'auto') return;
+      if (g.thumbEl) this.sizeThumb(g.thumbEl, null, g.thumbImg);
+      else this.sizeClone(clone, tv.video);
       if (clone.parentNode !== this.wrap) {
         this.parkCurrent();
         this.wrap.append(clone);
       }
       this.owner = tv;
       this.mediaReady = true;
+      this.host.setAttribute('data-vsp-shown', 'video');
       if (this.wrap.style.display !== 'block') {
         this.wrap.style.display = 'block';
         if (this.visible) this.position();
@@ -713,13 +1219,18 @@
       const g = tv && tv.grabber;
       const c = g && g.clone;
       const err = c && c.error ? (c.error.code + ':' + (c.error.message || '')) : 'none';
+      const info = g && g.debugInfo ? g.debugInfo() : null;
       const lines = [
         'mode=' + ((g && g.mode) || 'n/a') + (this.mediaReady ? ' shown=video' : ' shown=label'),
         c
           ? 'rs=' + c.readyState + ' ' + c.videoWidth + 'x' + c.videoHeight +
             ' t=' + (c.currentTime || 0).toFixed(2) + ' err=' + err
-          : 'clone=none'
+          : (g && g.thumbEl ? 'thumb' : 'clone=none')
       ];
+      if (info) {
+        lines.push('man=' + (info.manifest || '-') + ' thumbs=' + (info.thumbs || 'no'));
+        lines.push('hls=' + (info.hls || '-') + ' lvl=' + (info.level || '-'));
+      }
       this.debugEl.textContent = lines.join('\n');
       if (this.visible) this.position();
     }
@@ -730,6 +1241,7 @@
       this.setHostStyle('display', 'none');
       this.wrap.style.display = 'none';
       this.mediaReady = false;
+      this.host.setAttribute('data-vsp-shown', 'hidden');
       this.parkCurrent();
       if (this.usePopover && this.host.matches(':popover-open')) this.host.hidePopover();
     }
@@ -1031,7 +1543,8 @@
       const walker = this.doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       for (let el = walker.nextNode(); el; el = walker.nextNode()) {
         const name = el.localName;
-        if (name === 'video' && !isHelperPreviewVideo(el)) found.add(el);
+        if (name === 'vsp-preview' || name === 'vsp-debug') continue;
+        if (name === 'video' && !isHelperPreviewVideo(el) && !isOwnPreviewVideo(el)) found.add(el);
         else if (name === 'iframe' || name === 'frame') this.maybeAdoptFrame(el);
         const shadow = getShadowRoot(el);
         if (shadow) {
@@ -1154,12 +1667,20 @@
       else if (v && v.srcObject) srcKind = v.srcObject.constructor ? v.srcObject.constructor.name : 'srcObject';
       else if (/^blob:/i.test(src)) srcKind = 'blob/mse';
       else if (src) srcKind = (src.split('?')[0].split('.').pop() || 'url').slice(0, 8);
+      const tv0 = this.active || (videos[0] && this.tracked.get(videos[0]));
+      const g = tv0 && tv0.grabber;
+      const info = g && g.debugInfo ? g.debugInfo() : null;
+      if (this.ui && this.ui.visible && this.ui.updateDebug) {
+        try { this.ui.updateDebug(tv0); } catch (_) { /* ignore */ }
+      }
       const lines = [
         'vsp ' + EXT_VERSION + ' debug',
         'vids=' + videos.length + ' tracked=' + this.tracked.size + ' dur=' + dur + ' ' + srcKind,
         'ev=' + (this.recentEvents.slice(-5).join(',') || '-'),
         'pcancel=' + this.pcancelCount + ' pressed=' + (this.pressed ? 1 : 0) + ' drag=' + (this.dragging ? 1 : 0),
-        'hit=' + (this.lastHitKind || '-') + ' ' + (this.lastReason || '')
+        'hit=' + (this.lastHitKind || '-') + ' ' + (this.lastReason || ''),
+        'man=' + ((info && info.manifest) || '-') + ' thumbs=' + ((info && info.thumbs) || 'no'),
+        'hls=' + ((info && info.hls) || '-') + ' lvl=' + ((info && info.level) || '-')
       ];
       this.hud.set(lines.join('\n'));
     }
