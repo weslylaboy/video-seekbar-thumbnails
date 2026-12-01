@@ -1,98 +1,75 @@
-# Add-ons.mozilla.org listing helper
+# Listing text for addons.mozilla.org
 
-Draft copy and a submission checklist for publishing Video Seekbar Preview
-on [addons.mozilla.org](https://addons.mozilla.org/) (AMO). Paste these
-fields into the developer hub; adjust the support email and add-on URL
-slug before you submit.
+Copy these fields into the developer hub on AMO when you publish
+Video Seekbar Preview. Change the support email and the public URL
+before you submit.
 
-AMO’s short summary limit is 250 characters. The summary below is also
-under 132 characters, which matches the shorter cap used by some other
-stores.
+The short summary on AMO can be up to 250 characters. The summary
+below is also under 132 characters, which some other stores use.
 
 ## Name
 
 Video Seekbar Preview
 
-Suggested AMO URL slug: `video-seekbar-preview`
+Suggested URL on AMO: `video-seekbar-preview`
 
 ## Summary
 
-Shows a thumbnail of the frame under your pointer when you hover or drag a video's seekbar, on desktop and Android.
+Shows a small picture of the video when you drag or hover the progress bar, on a computer and on Android.
 
-(115 characters)
+(117 characters)
 
 ## Description
 
-Hover or drag a video’s seekbar, and a small thumbnail shows the frame at that position, with its timestamp. On a phone, the preview also follows a sideways swipe across the video when the player uses that gesture.
+When you drag or hover the progress bar of a video, a small picture shows the frame at that point, and the time. On a phone, if the player lets you swipe sideways on the video to seek, the picture follows that too.
 
-**What you get**
+It works with normal video files and with many streamed videos (HLS). The video you are watching does not jump. A small hidden copy is used for the picture. It works in Firefox on the computer and in Firefox for Android. It is free and open source (MIT). There is no account, no ads, and no remote service.
 
-- A thumbnail of the frame under your pointer or finger, not just a time label
-- Works with ordinary video files and with many streamed (HLS) players
-- The visible video is never seeked: a small hidden copy is used for the preview
-- Works in Firefox for desktop and Firefox for Android
-- Free and open source (MIT). No accounts, no ads, and no remote services
+To use it, install the extension. Open a page with a video and press play, because some players only load the file then. Move the mouse over the progress bar, or drag the bar with a finger. On some players you can also swipe sideways on the video.
 
-**How to use it**
+The time you see is exact. The picture is the nearest short time step, so on a very long video it can be a few seconds off.
 
-1. Install the add-on.
-2. Open a page with a video and start playback (some players only load the file once you press play).
-3. Hover the seekbar with a mouse, or drag the bar — or swipe sideways across the video — with a finger.
+On some videos it cannot show the picture, only the time. This includes protected videos (for example Netflix or Disney+) and DASH streams (.mpd). Live videos with no end time get no preview. If a player has a very unusual layout, the picture may not line up perfectly with the bar.
 
-The time label is exact. The picture is the nearest short time bucket, which on a very long video can be a few seconds off.
-
-**Limitations**
-
-- DRM-protected videos (for example Netflix or Disney+) cannot be captured. You still get the time label.
-- DASH streams (`.mpd`) currently show the time label only.
-- Live streams with no end time get no preview.
-- A player with unusual markup may not line up perfectly with the bar; a bottom-of-video fallback is used in that case.
-
-Source code: [https://gitlab.com/weslylaboy/video-seekbar-thumbnails](https://gitlab.com/weslylaboy/video-seekbar-thumbnails)
+Source code: https://gitlab.com/weslylaboy/video-seekbar-thumbnails
 
 ## Categories
 
-Select at most two. One is enough if it is a clean match.
+Pick at most two. One is enough if it fits well.
 
-- Firefox: **Photos, Music & Videos**
-- Firefox for Android: **Photos, Music & Videos** (check the Android platform box only if you still want Android listed — this add-on is tested on Android)
+- Firefox: Photos, Music & Videos
+- Firefox for Android: Photos, Music & Videos (check the Android box only if you want Android users to find it there; this extension was tested on Android)
 
-Optional second category if you want one: **Other**, or **Appearance**. Prefer a single category unless the form feels empty.
+A second category is optional: Other, or Appearance. One category is fine.
 
 Suggested tags: `video`, `seekbar`, `thumbnail`, `preview`, `player`, `android`
 
 ## Icon
 
-Upload a square PNG, at least 128×128. Use:
+Upload a square PNG, at least 128 x 128. Use `icons/icon-512.png` if you can, or `icons/icon-128.png`.
 
-- `icons/icon-512.png` (preferred listing icon), or
-- `icons/icon-128.png`
-
-The same artwork is already in the add-on package at 16, 32, 48, 96, and 128 px. There is no toolbar button, so there is no `browser_action` icon.
+The same art is already in the package at 16, 32, 48, 96, and 128 pixels. There is no toolbar button, so there is no browser_action icon.
 
 ## License
 
-MIT. The text is in `LICENSE` (Copyright (c) 2026 Wesly). Pick **MIT License** on the listing form.
+MIT. The text is in LICENSE (Copyright (c) 2026 Wesly). Pick MIT License on the form.
 
-Third-party: [hls.js](https://github.com/video-dev/hls.js) v1.7.4, Apache License 2.0. See `vendor/hls.js.LICENSE`.
+This extension also uses hls.js v1.7.4, Apache License 2.0. See vendor/hls.js.LICENSE.
+https://github.com/video-dev/hls.js
 
 ## Privacy policy
 
-This add-on has a privacy policy (check the box and paste the following).
-
----
+This extension has a privacy policy. Check the box and paste the text below.
 
 Video Seekbar Preview collects no data.
 
-It does not include analytics, advertising, accounts, or crash reporting. It does not send information to the author or to any other server. It does not store browsing history.
+It has no analytics, ads, accounts, or crash reporting. It does not send information to the author or to any other server. It does not store your browsing history.
 
-The add-on runs only in your browser, on pages that contain a video. If a video is streamed (HLS), a small low-quality copy may be requested from the same site you are already watching, using that site’s ordinary cookies, so a preview frame can be shown. Those requests stay between your browser and the site. Nothing is uploaded elsewhere.
+The extension runs only in your browser, on pages that have a video. If a video is streamed (HLS), a small low quality copy may be requested from the same site you are already watching, using the normal cookies of that site, so a picture can be shown. Those requests stay between your browser and the site. Nothing is uploaded somewhere else.
 
-You can uninstall the add-on at any time from Firefox’s add-ons manager.
+You can remove the extension at any time from the Firefox addons manager.
 
----
-
-The manifest already declares this with:
+The manifest already says this:
 
 ```json
 "browser_specific_settings": {
@@ -104,62 +81,58 @@ The manifest already declares this with:
 }
 ```
 
-That key has been required for new AMO submissions since 3 November 2025. Do not remove it.
+AMO has required that key for new submissions since 3 November 2025. Do not remove it.
 
-## Permissions justification
+## Why it runs on all sites
 
-The add-on requests no `permissions` or `optional_permissions` in `manifest.json`. It uses a content script with `matches: ["<all_urls>"]` (plus `all_frames` and `match_about_blank`) so it can attach a preview to a video on any site. Videos are not limited to a fixed list of domains.
+The extension asks for no permissions and no optional permissions in manifest.json. It uses a content script with matches: ["<all_urls>"] (and all_frames and match_about_blank) so it can show a picture on a video on any site. Videos are not limited to a short list of domains.
 
-Firefox will still tell users that the add-on can access data on all websites, because the content script runs broadly. That access is used only to find `<video>` elements, watch seekbar pointer or touch input, and draw the preview overlay. It does not read form fields, cookies, or page text for any other purpose, and it does not send page content off the device.
+Firefox will still tell users that the extension can access data on all websites, because the content script runs on many pages. That access is used only to find video elements, watch the progress bar, and draw the picture. It does not read form fields, cookies, or page text for any other reason, and it does not send page content off the device.
 
 ## Notes for reviewers
 
-Paste this into **Notes for Reviewers** on the version:
+Paste this into Notes for Reviewers on the version:
 
----
+This extension shows a frame picture while the user drags or hovers a video progress bar. It does not collect or send personal data. data_collection_permissions.required is none.
 
-Thank you for reviewing Video Seekbar Preview.
+How to test: open a page with a normal video, for example a file on archive.org, start playback, and drag or hover the progress bar. A picture and the time should appear. On a phone, a mostly sideways swipe on some players should also open the picture.
 
-This add-on shows a frame thumbnail while the user hovers or drags a video seekbar. It does not collect or transmit personal data (`data_collection_permissions.required` is `none`).
+Copied library (official build, with one small change as noted):
 
-How to test: load any page with a same-origin or CORS-friendly `<video>` (for example a file on archive.org), start playback, and hover or drag the seekbar. A thumbnail and timestamp should appear. On a touch device, a mostly-horizontal swipe on a Vidstack-style player should also open the preview.
-
-Third-party library (unmodified official build except as noted):
-
-- hls.js v1.7.4, light UMD build, Apache-2.0
+- hls.js v1.7.4, light UMD build, Apache License 2.0
 - Official release tag: https://github.com/video-dev/hls.js/releases/tag/v1.7.4
 - Official file: https://github.com/video-dev/hls.js/blob/v1.7.4/dist/hls.light.min.js
 - Readable source: https://github.com/video-dev/hls.js/tree/v1.7.4
-- License in the package: `vendor/hls.js.LICENSE`
-- The copy in `vendor/hls.light.min.js` is that official light build with only the trailing `//# sourceMappingURL=hls.light.min.js.map` comment removed, so the add-on does not request a missing `.map` file. No other edits.
+- License in the package: vendor/hls.js.LICENSE
+- The copy in vendor/hls.light.min.js is that official light build, with only the last //# sourceMappingURL=hls.light.min.js.map comment removed, so the extension does not request a .map file that is not there. No other edits.
 
-Our own scripts (`content/*.js`, `content/*.css`) are not minified or bundled. The published ZIP/XPI is the source, minus `.git`. A source-code package should not be required for first-party code. If you would like one anyway, the GitLab repo is https://gitlab.com/weslylaboy/video-seekbar-thumbnails (branch `main`).
+The project scripts (content/*.js, content/*.css) are not minified or bundled. The published ZIP or XPI is the source, minus .git. A separate source package should not be needed for this code. If you still want one, the GitLab repo is https://gitlab.com/weslylaboy/video-seekbar-thumbnails (branch main).
 
 There is no account, no paid feature, and no remote API.
 
----
-
 ## Manifest notes already in the package
 
-- `browser_specific_settings.gecko.id` is `video-seekbar-preview@example.local`
-- `strict_min_version` is `140.0` (desktop) and `142.0` (Android), which matches Firefox’s data-collection consent UI
-- `data_collection_permissions.required` is `["none"]`
+- browser_specific_settings.gecko.id is video-seekbar-preview@example.local
+- strict_min_version is 140.0 (computer) and 142.0 (Android), which matches the data collection screen in Firefox
+- data_collection_permissions.required is ["none"]
 
-**Change the add-on ID before the first AMO signing if you do not want `example.local`.** The ID is permanent once AMO has signed the add-on. A typical choice is an email-like string you control, for example `video-seekbar-preview@weslylaboy`. Edit `manifest.json` and ship that build as 0.1.6 (or a new version) so testers who already sideloaded the old ID can reinstall.
+Change the extension id before the first AMO signing if you do not want example.local. The id cannot be changed later once AMO has signed the extension. You can use an id that looks like an email you control, for example video-seekbar-preview@weslylaboy. Edit manifest.json and ship that build as a new version so people who already installed the old id can install it again.
 
 ## Steps to submit
 
-1. Create or sign in to a [Mozilla account](https://addons.mozilla.org/), then open the [Add-on Developer Hub](https://addons.mozilla.org/developers/) and click **Submit a New Add-on**.
-2. Choose a distribution type:
-   - **On this site** (listed): public AMO page, search, and automatic updates. Use this to publish it for everyone.
-   - **On your own** (unlisted / self-distributed): AMO only signs the file; you host the `.xpi` yourself.
-3. Upload `/workspace/video-seekbar-preview.zip` (or the `.xpi`). They are identical.
-4. After validation, select compatible platforms: **Firefox for desktop** and **Firefox for Android** (this add-on is tested on both). Do not check Android if you do not want Android users to install it from AMO.
-5. When asked whether you need to submit source code: **No** should be enough (see notes above). If the validator flags `vendor/hls.light.min.js` as minified, choose **Yes** and upload a zip of the Git repository, plus the reviewer notes that explain the one-line sourcemap strip.
-6. Fill in the name, summary, description, categories, MIT license, privacy policy, and notes for reviewers from this file. Upload `icons/icon-512.png` as the listing icon.
-7. Optional but recommended: add 1280×800 screenshots (seekbar hover on desktop, swipe preview on Android). Do not put essential text in the images.
-8. Add a support email (required in practice if you want users to reach you). A support site or the GitLab issues page is helpful.
-9. Leave “This add-on is experimental” unchecked unless you want reduced visibility. Leave the “requires payment” box unchecked.
-10. Submit the version and wait for the confirmation email. Listed add-ons may get a further policy review after they appear.
+1. Create or sign in to a Mozilla account, then open the developer hub on AMO and click the button to submit a new extension.
+2. Choose how it is distributed. "On this site" means a public AMO page, search, and automatic updates. Use this to publish it for everyone. "On your own" means AMO only signs the file and you host the .xpi yourself.
+3. Upload /workspace/video-seekbar-preview.zip (or the .xpi). They are the same file.
+4. After validation, select the platforms: Firefox for desktop and Firefox for Android, if you want both. This extension was tested on both. Do not check Android if you do not want Android users to install it from AMO.
+5. When asked whether you need to submit source code, No should be enough (see the notes above). If the validator flags vendor/hls.light.min.js as minified, choose Yes and upload a zip of the Git repository, and use the reviewer notes that explain the source map comment.
+6. Fill in the name, summary, description, categories, MIT license, privacy policy, and notes for reviewers from this file. Upload icons/icon-512.png as the listing icon.
+7. Screenshots are optional but useful, 1280 x 800, one of the progress bar on a computer and one on Android. Do not put important text only in the images.
+8. Add a support email so users can reach you. A support site or the GitLab issues page also helps.
+9. Leave "This add-on is experimental" unchecked unless you want it harder to find. Leave the "requires payment" box unchecked.
+10. Submit the version and wait for the confirmation email. Listed extensions may get another policy review after they appear.
 
-For official instructions see [Submitting an add-on](https://extensionworkshop.com/documentation/publish/submitting-an-add-on/), [Source code submission](https://extensionworkshop.com/documentation/publish/source-code-submission/), and [Third party library usage](https://extensionworkshop.com/documentation/publish/third-party-library-usage/).
+Official instructions:
+
+- https://extensionworkshop.com/documentation/publish/submitting-an-add-on/
+- https://extensionworkshop.com/documentation/publish/source-code-submission/
+- https://extensionworkshop.com/documentation/publish/third-party-library-usage/

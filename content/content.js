@@ -90,7 +90,7 @@
   const log = (...args) => { if (CONFIG.debug) console.debug('[vsp]', ...args); };
 
   // Shown in the on-screen HUD. Keep in sync with manifest.json.
-  const EXT_VERSION = '0.1.6';
+  const EXT_VERSION = '0.1.7';
 
 
   // Marks a document as handled so a parent frame's script and the frame's

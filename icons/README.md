@@ -1,17 +1,18 @@
 # Icons
 
-The mark is a rounded video tile, a seek rail with a gold playhead, and a
-floating thumbnail card (sun and mountains) pointing at the playhead.
+The icon is a small video screen, a progress bar with a gold marker, and
+a little picture of a sun and mountains.
 
-| File | Role |
-| --- | --- |
-| `icon.svg` | Source artwork (32×32 viewBox), dark tile. Render 32–512 from this. |
-| `icon-16.svg` | Pixel-hinted 16×16 companion of the same mark. |
-| `icon-light.svg`, `icon-light-16.svg` | Light-theme variants. Not used in the manifest: the dark tile with a light-blue border already reads on light and dark browser chrome. |
-| `icon-16.png` … `icon-128.png` | Manifest icons. 16 px is rendered from `icon-16.svg`; the others from `icon.svg`. |
-| `icon-256.png`, `icon-512.png` | Store listing icons. AMO asks for a square PNG or JPEG, at least 128×128 (512 is a good upload). |
+icon.svg is the source (32 x 32). The PNG files from 32 to 512 are made
+from this file. icon-16.svg is a sharper drawing for the 16 pixel size.
+The light files (icon-light.svg and the light PNGs) are a light version.
+The manifest uses the dark ones.
 
-PNGs were produced with [CairoSVG](https://cairosvg.org/). To rebuild:
+icon-16.png to icon-128.png go in the manifest.
+icon-256.png and icon-512.png are for the store. AMO wants a square PNG,
+at least 128 x 128. 512 is a good size to upload.
+
+The PNG files were made with CairoSVG. To rebuild one:
 
 ```sh
 python3 -c "import cairosvg; cairosvg.svg2png(url='icon.svg', write_to='icon-128.png', output_width=128, output_height=128)"
